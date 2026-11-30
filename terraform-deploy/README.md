@@ -83,3 +83,17 @@ For apply, a consumer may set `apply: 'true'` **only after** reviewing the targe
 ### Local validation
 
 Run the offline test command in [reviewed apply validation](../terraform-apply-saved/README.md#validation-and-outstanding-gates), plus `bash -n terraform-deploy/summarize-plan.sh` and `bash -n terraform-deploy/run-terraform.sh`. The unit tests use a fake Terraform executable and disposable temporary files, with no external service access. The offline command includes a local built-in `terraform_data` plan without a backend, cloud access or apply. A separate existing test also performs a real local apply, and is excluded from that command. The installed Terraform version may differ from the action's pinned version. These tests do not replace a consumer-owned nonproduction workflow smoke test.
+
+## OIDC authentication
+
+Set `auth-mode: oidc`, `azure-client-id`, `azure-tenant-id` and `azure-subscription`. Grant `id-token: write` to the calling job. Create an empty `AZURE_CONFIG_DIR` under `RUNNER_TEMP` before calling the action, and remove it at job exit even if a step fails. Run the action in its own OIDC job. The default `auth-mode: legacy` retains the existing `azure-credentials` contract. OIDC mode rejects client-secret inputs and alternate inherited Azure credentials.
+
+```yaml
+permissions:
+  contents: read
+  id-token: write
+```
+
+The shared [Azure OIDC login](../azure-oidc-login/README.md) authenticates Azure CLI and configures native OIDC for both Terraform providers. The AzureRM backend requires the matching Entra data-plane authentication and scoped Blob permissions. Protect the exact GitHub environment and review the resource scopes before dispatch.
+
+`auth-mode` is independent of `execution-mode`. With OIDC selected, a reviewed apply signs in once before lookup and delegates to the immutable saved-apply action with explicit session reuse. The delegated action checks the CLI and native Terraform identities before processing the reviewed plan. Keep the existing review requirements, plan integrity checks and scoped plan/event storage.

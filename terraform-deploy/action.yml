@@ -6,12 +6,22 @@ inputs:
     required: false
     default: 'legacy'
     description: "legacy, reviewed-plan or reviewed-apply"
+  auth-mode:
+    required: false
+    default: 'legacy'
+    description: "Azure authentication mode: legacy or oidc"
   azure-credentials:
-    required: true
-    description: "Azure credentials for authentication"
+    required: false
+    description: "Existing service-principal credentials for legacy authentication"
+  azure-client-id:
+    required: false
+    description: "Microsoft Entra application client ID for OIDC"
+  azure-tenant-id:
+    required: false
+    description: "Microsoft Entra tenant ID for OIDC"
   azure-subscription:
     required: false
-    description: "Azure subscription to deploy to (defaults to first subscription in credentials)"
+    description: "Deployment subscription override; required in OIDC mode"
   directory:
     required: false
     default: 'terraform'
@@ -121,8 +131,26 @@ runs:
           *) echo 'Unsupported execution mode.' >&2; exit 1 ;;
         esac
 
+    - name: Validate Azure authentication
+      shell: bash
+      env:
+        AUTH_MODE: ${{ inputs.auth-mode }}
+        HAS_AZURE_CREDENTIALS: ${{ inputs.azure-credentials != '' }}
+        OIDC_CLIENT_ID: ${{ inputs.azure-client-id }}
+        OIDC_TENANT_ID: ${{ inputs.azure-tenant-id }}
+        OIDC_SUBSCRIPTION_ID: ${{ inputs.azure-subscription }}
+      run: bash "$GITHUB_ACTION_PATH/../azure-oidc-login/validate-terraform-auth.sh"
+
+    - name: Authenticate deployment identity with OIDC
+      if: ${{ inputs.auth-mode == 'oidc' }}
+      uses: aardex/AardexActions/azure-oidc-login@3e058968587702ad170e06708d586fce4335064d
+      with:
+        client-id: ${{ inputs.azure-client-id }}
+        tenant-id: ${{ inputs.azure-tenant-id }}
+        subscription-id: ${{ inputs.azure-subscription }}
+
     - name: Login to Azure
-      if: ${{ inputs.execution-mode != 'reviewed-apply' }}
+      if: ${{ inputs.execution-mode != 'reviewed-apply' && inputs.auth-mode == 'legacy' }}
       shell: bash
       run: |
         CLIENT_ID=$(echo '${{ inputs.azure-credentials }}' | jq -r .clientId)
@@ -307,7 +335,7 @@ runs:
         python3 "${{ github.action_path }}/summarize-apply.py" 2>/dev/null || echo '::warning::Terraform apply summary unavailable.'
 
     - name: Authenticate for reviewed plan lookup
-      if: ${{ inputs.execution-mode == 'reviewed-apply' }}
+      if: ${{ inputs.execution-mode == 'reviewed-apply' && inputs.auth-mode == 'legacy' }}
       shell: bash
       env:
         AZURE_CREDENTIALS: ${{ inputs.azure-credentials }}
@@ -344,10 +372,31 @@ runs:
     # A relative uses path resolves to the consumer checkout. Pin the existing
     # saved-apply action so it remains independent of the reviewed checkout.
     - name: Apply reviewed saved plan
-      if: ${{ inputs.execution-mode == 'reviewed-apply' }}
+      if: ${{ inputs.execution-mode == 'reviewed-apply' && inputs.auth-mode == 'legacy' }}
       uses: aardex/AardexActions/terraform-apply-saved@af5e84a40438273e9a71ac5ee49bec2f5de71c76
       with:
         azure-credentials: ${{ inputs.azure-credentials }}
+        azure-subscription: ${{ inputs.azure-subscription }}
+        github-token: ${{ inputs.github-token }}
+        directory: ${{ inputs.directory }}
+        plan-id: ${{ inputs.plan-id }}
+        plan-sha256: ${{ steps.reviewed_plan.outputs.sha256 }}
+        plan-commit: ${{ steps.reviewed_plan.outputs.commit }}
+        plan-workspace: ${{ steps.reviewed_plan.outputs.workspace }}
+        plan-environment: ${{ inputs.plan-environment }}
+        plan-storage-account: ${{ inputs.plan-storage-account }}
+        plan-storage-container: ${{ inputs.plan-storage-container }}
+        plan-events-container: ${{ inputs.plan-events-container }}
+        apply-summary-mode: ${{ inputs.apply-summary-mode }}
+
+    - name: Apply reviewed saved plan with OIDC
+      if: ${{ inputs.execution-mode == 'reviewed-apply' && inputs.auth-mode == 'oidc' }}
+      uses: aardex/AardexActions/terraform-apply-saved@f1fbb51d2ddd670fdfd5e3c0963b1ddbed2fbed9
+      with:
+        auth-mode: oidc
+        reuse-oidc-session: 'true'
+        azure-client-id: ${{ inputs.azure-client-id }}
+        azure-tenant-id: ${{ inputs.azure-tenant-id }}
         azure-subscription: ${{ inputs.azure-subscription }}
         github-token: ${{ inputs.github-token }}
         directory: ${{ inputs.directory }}

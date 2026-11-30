@@ -4,16 +4,20 @@ on:
     paths:
       - 'azure-oidc-login/**'
       - 'terraform-apply-saved/**'
+      - 'terraform-deploy/action.yml'
       - 'terraform-deploy/run-terraform.sh'
       - 'terraform-deploy/tests/**'
+      - 'terraform-destroy/action.yml'
       - '.github/workflows/azure-oidc-login.yml'
   push:
     branches: [main]
     paths:
       - 'azure-oidc-login/**'
       - 'terraform-apply-saved/**'
+      - 'terraform-deploy/action.yml'
       - 'terraform-deploy/run-terraform.sh'
       - 'terraform-deploy/tests/**'
+      - 'terraform-destroy/action.yml'
       - '.github/workflows/azure-oidc-login.yml'
 permissions:
   contents: read

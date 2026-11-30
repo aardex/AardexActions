@@ -2,12 +2,22 @@ name: terraform-destroy
 description: Plan and (optionally) apply a Terraform destroy against Azure
 
 inputs:
+  auth-mode:
+    required: false
+    default: 'legacy'
+    description: "Azure authentication mode: legacy or oidc"
   azure-credentials:
-    required: true
-    description: "Azure credentials for authentication"
+    required: false
+    description: "Existing service-principal credentials for legacy authentication"
+  azure-client-id:
+    required: false
+    description: "Microsoft Entra application client ID for OIDC"
+  azure-tenant-id:
+    required: false
+    description: "Microsoft Entra tenant ID for OIDC"
   azure-subscription:
     required: false
-    description: "Azure subscription to destroy in (defaults to subscription in credentials)"
+    description: "Deployment subscription override; required in OIDC mode"
   directory:
     required: false
     default: 'terraform'
@@ -30,7 +40,26 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Validate Azure authentication
+      shell: bash
+      env:
+        AUTH_MODE: ${{ inputs.auth-mode }}
+        HAS_AZURE_CREDENTIALS: ${{ inputs.azure-credentials != '' }}
+        OIDC_CLIENT_ID: ${{ inputs.azure-client-id }}
+        OIDC_TENANT_ID: ${{ inputs.azure-tenant-id }}
+        OIDC_SUBSCRIPTION_ID: ${{ inputs.azure-subscription }}
+      run: bash "$GITHUB_ACTION_PATH/../azure-oidc-login/validate-terraform-auth.sh"
+
+    - name: Authenticate deployment identity with OIDC
+      if: ${{ inputs.auth-mode == 'oidc' }}
+      uses: aardex/AardexActions/azure-oidc-login@3e058968587702ad170e06708d586fce4335064d
+      with:
+        client-id: ${{ inputs.azure-client-id }}
+        tenant-id: ${{ inputs.azure-tenant-id }}
+        subscription-id: ${{ inputs.azure-subscription }}
+
     - name: Extract Azure credentials
+      if: ${{ inputs.auth-mode == 'legacy' }}
       shell: bash
       run: |
         echo "ARM_CLIENT_ID=$(echo '${{ inputs.azure-credentials }}' | jq -r .clientId)" >> $GITHUB_ENV
@@ -77,10 +106,14 @@ runs:
       run: terraform validate -no-color
 
     - name: Terraform Plan Destroy
+      id: destroy_plan
       shell: bash
       working-directory: ${{ inputs.directory }}
+      env:
+        AUTH_MODE: ${{ inputs.auth-mode }}
+        PLAN_ARGS: ${{ inputs.plan-args }}
       run: |
-        PLAN_ARGS="${{ inputs.plan-args }}"
+        if [[ "$AUTH_MODE" == oidc ]]; then umask 077; fi
 
         if [ -f "terraform.tfvars" ]; then
           echo "✅ terraform.tfvars found, using it."
@@ -99,13 +132,13 @@ runs:
         "${CMD[@]}" > result.txt 2>&1
 
     - name: Terraform Show Destroy Plan
-      if: always()
+      if: ${{ always() && inputs.auth-mode == 'legacy' }}
       shell: bash
       working-directory: ${{ inputs.directory }}
       run: terraform show -json tfdestroy.tfplan > tfdestroy.json
 
     - name: Upload Destroy Plan Artifact
-      if: always()
+      if: ${{ always() && inputs.auth-mode == 'legacy' }}
       uses: actions/upload-artifact@v4
       with:
         name: tfdestroy
@@ -115,8 +148,37 @@ runs:
           ${{ inputs.directory }}/result.txt
         retention-days: 15
 
+    - name: Summarize OIDC destroy plan
+      if: ${{ inputs.auth-mode == 'oidc' && steps.destroy_plan.outcome == 'success' }}
+      shell: bash
+      working-directory: ${{ inputs.directory }}
+      run: |
+        count=$(terraform show -json tfdestroy.tfplan 2>/dev/null |
+          jq -er '[.resource_changes[]? | select(.change.actions | index("delete"))] | length' 2>/dev/null) || {
+          echo 'Terraform destroy plan summary failed.' >&2
+          exit 1
+        }
+        printf 'Terraform destroy plan contains %s resource deletions.\n' "$count" >> "$GITHUB_STEP_SUMMARY"
+
     - name: Terraform Apply Destroy
       if: ${{ inputs.apply == 'true'}}
       shell: bash
       working-directory: ${{ inputs.directory }}
-      run: terraform apply -input=false -auto-approve tfdestroy.tfplan
+      env:
+        AUTH_MODE: ${{ inputs.auth-mode }}
+      run: |
+        if [[ "$AUTH_MODE" == oidc ]]; then
+          umask 077
+          if ! terraform apply -input=false -auto-approve tfdestroy.tfplan > result.txt 2>&1; then
+            echo 'Terraform destroy failed.' >&2
+            exit 1
+          fi
+        else
+          terraform apply -input=false -auto-approve tfdestroy.tfplan
+        fi
+
+    - name: Remove local OIDC destroy files
+      if: ${{ always() && inputs.auth-mode == 'oidc' && steps.destroy_plan.outcome != 'skipped' }}
+      shell: bash
+      working-directory: ${{ inputs.directory }}
+      run: rm -f -- tfdestroy.tfplan result.txt

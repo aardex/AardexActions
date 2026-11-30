@@ -1,0 +1,54 @@
+from pathlib import Path
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+OIDC_LOGIN = "aardex/AardexActions/azure-oidc-login@"
+
+
+def action(name):
+    return (ROOT / name / "action.yml").read_text()
+
+
+def step(text, name):
+    marker = f"    - name: {name}\n"
+    return text.split(marker, 1)[1].split("\n    - name: ", 1)[0]
+
+
+class TerraformExecutionAuthentication(unittest.TestCase):
+    def test_all_actions_default_to_legacy_validate_and_reuse_shared_login(self):
+        for name in ("terraform-deploy", "terraform-apply-saved", "terraform-destroy"):
+            with self.subTest(name=name):
+                text = action(name)
+                self.assertIn("  auth-mode:\n    required: false\n    default: 'legacy'", text)
+                self.assertIn("validate-terraform-auth.sh", step(text, "Validate Azure authentication"))
+                self.assertEqual(text.count(OIDC_LOGIN), 1)
+                self.assertIn("inputs.auth-mode == 'oidc'", step(text, "Authenticate deployment identity with OIDC"))
+
+    def test_reviewed_apply_does_not_repeat_oidc_login(self):
+        deploy = action("terraform-deploy")
+        old_delegate = step(deploy, "Apply reviewed saved plan")
+        self.assertIn("inputs.auth-mode == 'legacy'", old_delegate)
+        self.assertIn("@af5e84a40438273e9a71ac5ee49bec2f5de71c76", old_delegate)
+        self.assertIn("azure-credentials", old_delegate)
+        new_delegate = step(deploy, "Apply reviewed saved plan with OIDC")
+        self.assertIn("inputs.auth-mode == 'oidc'", new_delegate)
+        self.assertRegex(new_delegate, r"terraform-apply-saved@[0-9a-f]{40}\b")
+        self.assertIn("reuse-oidc-session: 'true'", new_delegate)
+        self.assertNotIn("azure-credentials", new_delegate)
+        self.assertIn("inputs.auth-mode == 'legacy'", step(deploy, "Authenticate for reviewed plan lookup"))
+
+        saved = action("terraform-apply-saved")
+        self.assertIn("inputs.reuse-oidc-session == 'false'", step(saved, "Authenticate deployment identity with OIDC"))
+        self.assertIn("inputs.auth-mode == 'legacy'", step(saved, "Authenticate deployment identity"))
+        self.assertLess(saved.index("Verify checkout and initialize"), saved.index("Verify and claim reviewed plan"))
+        self.assertLess(saved.index("Verify and claim reviewed plan"), saved.index("Apply reviewed plan"))
+
+    def test_destroy_keeps_legacy_artifacts_and_uses_counts_for_oidc(self):
+        destroy = action("terraform-destroy")
+        self.assertIn("inputs.auth-mode == 'legacy'", step(destroy, "Upload Destroy Plan Artifact"))
+        self.assertIn("inputs.auth-mode == 'legacy'", step(destroy, "Extract Azure credentials"))
+        self.assertIn("plan -destroy", step(destroy, "Terraform Plan Destroy"))
+        self.assertIn("inputs.auth-mode == 'oidc'", step(destroy, "Summarize OIDC destroy plan"))
+        self.assertIn("inputs.apply == 'true'", step(destroy, "Terraform Apply Destroy"))
+        self.assertIn("rm -f -- tfdestroy.tfplan result.txt", step(destroy, "Remove local OIDC destroy files"))
