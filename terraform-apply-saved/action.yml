@@ -2,12 +2,26 @@ name: terraform-apply-saved
 description: Apply an independently reviewed, single-use Azure Blob Terraform plan
 
 inputs:
+  auth-mode:
+    required: false
+    default: 'legacy'
+    description: "Azure authentication mode: legacy or oidc"
   azure-credentials:
-    required: true
-    description: "Existing deployment service-principal credentials"
+    required: false
+    description: "Existing deployment service-principal credentials for legacy authentication"
+  azure-client-id:
+    required: false
+    description: "Microsoft Entra application client ID for OIDC"
+  azure-tenant-id:
+    required: false
+    description: "Microsoft Entra tenant ID for OIDC"
   azure-subscription:
     required: false
-    description: "Deployment subscription override"
+    description: "Deployment subscription override; required in OIDC mode"
+  reuse-oidc-session:
+    required: false
+    default: 'false'
+    description: "Reuse the verified OIDC job session created by a parent action"
   github-token:
     required: true
     description: "Read token for private Terraform modules"
@@ -49,7 +63,27 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Validate Azure authentication
+      shell: bash
+      env:
+        AUTH_MODE: ${{ inputs.auth-mode }}
+        HAS_AZURE_CREDENTIALS: ${{ inputs.azure-credentials != '' }}
+        OIDC_CLIENT_ID: ${{ inputs.azure-client-id }}
+        OIDC_TENANT_ID: ${{ inputs.azure-tenant-id }}
+        OIDC_SUBSCRIPTION_ID: ${{ inputs.azure-subscription }}
+        REUSE_OIDC_SESSION: ${{ inputs.reuse-oidc-session }}
+      run: bash "$GITHUB_ACTION_PATH/../azure-oidc-login/validate-terraform-auth.sh"
+
+    - name: Authenticate deployment identity with OIDC
+      if: ${{ inputs.auth-mode == 'oidc' && inputs.reuse-oidc-session == 'false' }}
+      uses: aardex/AardexActions/azure-oidc-login@3e058968587702ad170e06708d586fce4335064d
+      with:
+        client-id: ${{ inputs.azure-client-id }}
+        tenant-id: ${{ inputs.azure-tenant-id }}
+        subscription-id: ${{ inputs.azure-subscription }}
+
     - name: Authenticate deployment identity
+      if: ${{ inputs.auth-mode == 'legacy' }}
       shell: bash
       env:
         AZURE_CREDENTIALS: ${{ inputs.azure-credentials }}
