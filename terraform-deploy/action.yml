@@ -200,7 +200,12 @@ runs:
       working-directory: ${{ inputs.directory }}
       env:
         TFVARS_CONTENT: ${{ inputs.tfvars-content }}
+        AUTH_MODE: ${{ inputs.auth-mode }}
       run: |
+        if [[ "$AUTH_MODE" == oidc ]]; then
+          umask 077
+          rm -f -- terraform.tfvars
+        fi
         echo "📝 Creating terraform.tfvars from input"
         while IFS= read -r line; do
           echo "::add-mask::$line"
@@ -393,7 +398,7 @@ runs:
 
     - name: Checkout reviewed commit
       if: ${{ inputs.execution-mode == 'reviewed-apply' }}
-      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       with:
         ref: ${{ steps.reviewed_plan.outputs.commit }}
         token: ${{ github.token }}
