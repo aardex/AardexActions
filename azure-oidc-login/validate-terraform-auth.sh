@@ -7,7 +7,7 @@ fail() {
   exit 1
 }
 
-reuse=${REUSE_OIDC_SESSION:-false}
+reuse=${REUSE_OIDC_SESSION-false}
 case "$reuse" in
   true|false) ;;
   *) fail 'reuse-oidc-session must be true or false.' ;;
@@ -45,8 +45,14 @@ if [[ "$reuse" == false ]]; then
   exit 0
 fi
 
-# A reviewed apply can reuse its parent action's authenticated job context.
-# Check both Terraform provider settings and the actual Azure CLI account.
+# Only a successful shared OIDC login in the calling job records this context.
+# Azure CLI account metadata alone does not identify the authentication method.
+context=$(bash "$auth_dir/terraform-session-context.sh") ||
+  fail 'Cannot resolve the Azure OIDC session context.'
+[[ "${TF_AZURE_OIDC_SESSION:-}" == "$context" ]] ||
+  fail 'Reuse requires the OIDC session established by the calling action in this job.'
+
+# Also check the configured Terraform identity and the actual Azure CLI account.
 [[ "${ARM_CLIENT_ID:-}" == "$OIDC_CLIENT_ID" &&
    "${ARM_TENANT_ID:-}" == "$OIDC_TENANT_ID" &&
    "${ARM_SUBSCRIPTION_ID:-}" == "$OIDC_SUBSCRIPTION_ID" &&

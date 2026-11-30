@@ -74,13 +74,14 @@ runs:
         REUSE_OIDC_SESSION: ${{ inputs.reuse-oidc-session }}
       run: bash "$GITHUB_ACTION_PATH/../azure-oidc-login/validate-terraform-auth.sh"
 
-    - name: Authenticate deployment identity with OIDC
+    - name: Configure native Terraform OIDC
       if: ${{ inputs.auth-mode == 'oidc' && inputs.reuse-oidc-session == 'false' }}
-      uses: aardex/AardexActions/azure-oidc-login@3e058968587702ad170e06708d586fce4335064d
-      with:
-        client-id: ${{ inputs.azure-client-id }}
-        tenant-id: ${{ inputs.azure-tenant-id }}
-        subscription-id: ${{ inputs.azure-subscription }}
+      shell: bash
+      env:
+        OIDC_CLIENT_ID: ${{ inputs.azure-client-id }}
+        OIDC_TENANT_ID: ${{ inputs.azure-tenant-id }}
+        OIDC_SUBSCRIPTION_ID: ${{ inputs.azure-subscription }}
+      run: bash "$GITHUB_ACTION_PATH/../azure-oidc-login/prepare-env.sh"
 
     - name: Authenticate deployment identity
       if: ${{ inputs.auth-mode == 'legacy' }}
@@ -97,7 +98,7 @@ runs:
         az account set --subscription "$subscription_id"
 
     - name: Setup Terraform
-      uses: hashicorp/setup-terraform@v3
+      uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
       with:
         terraform_version: 1.13.3
         terraform_wrapper: false
@@ -124,6 +125,7 @@ runs:
       shell: bash
       working-directory: ${{ inputs.directory }}
       env:
+        TERRAFORM_PRIVATE_DIAGNOSTICS: ${{ inputs.auth-mode == 'oidc' }}
         EXPECTED_COMMIT: ${{ inputs.plan-commit }}
         EXPECTED_WORKSPACE: ${{ inputs.plan-workspace }}
         AUTH_MODE: ${{ inputs.auth-mode }}
@@ -144,6 +146,14 @@ runs:
         version=$(terraform version -json 2>/dev/null | jq -er .terraform_version) || exit 1
         [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
         { echo "version=$version"; echo "root=$root"; } >> "$GITHUB_OUTPUT"
+
+    - name: Authenticate deployment identity with OIDC
+      if: ${{ inputs.auth-mode == 'oidc' && inputs.reuse-oidc-session == 'false' }}
+      uses: aardex/AardexActions/azure-oidc-login@3e058968587702ad170e06708d586fce4335064d
+      with:
+        client-id: ${{ inputs.azure-client-id }}
+        tenant-id: ${{ inputs.azure-tenant-id }}
+        subscription-id: ${{ inputs.azure-subscription }}
 
     - name: Verify and claim reviewed plan
       id: acquire
@@ -166,6 +176,7 @@ runs:
       shell: bash
       working-directory: ${{ inputs.directory }}
       env:
+        TERRAFORM_PRIVATE_DIAGNOSTICS: ${{ inputs.auth-mode == 'oidc' }}
         REVIEWED_PLAN_PATH: ${{ steps.acquire.outputs.plan-path }}
         EXPECTED_SHA256: ${{ inputs.plan-sha256 }}
         PLAN_EXPIRES_AT: ${{ steps.acquire.outputs.expires-at }}

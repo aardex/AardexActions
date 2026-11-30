@@ -14,7 +14,9 @@ Set `auth-mode: oidc`, `azure-client-id`, `azure-tenant-id` and `azure-subscript
 
 The shared [Azure OIDC login](../azure-oidc-login/README.md) configures CLI authentication and native OIDC for the AzureRM and AzureAD providers. The AzureRM backend must use Entra data-plane authentication. Keep the existing reviewed source, plan checksum, environment, storage, workspace and approval requirements.
 
-The unified deploy action passes `reuse-oidc-session: true` after its own OIDC login in reviewed apply mode. The saved apply action checks the Azure CLI identity, tenant and subscription and verifies the native Terraform OIDC settings before touching the plan. Direct callers can leave reuse at its default of `false`.
+The unified deploy action passes `reuse-oidc-session: true` after a successful shared OIDC login and records that login for the current job, profile and Azure identifiers. Saved apply requires that context as well as matching CLI and native Terraform identities. Standalone callers leave reuse at its default of `false`. They initialize Terraform using native OIDC and sign in to Azure CLI immediately before the first Blob operation. OIDC failures report the stage and exit status without including the captured standard error.
+
+Use a plan generated with native OIDC and Entra storage authentication. Review the provider and backend configuration used to produce it. Explicit backend credentials or alternate authentication settings can be retained in the saved plan and override runtime defaults. Regenerate any plan made with explicit legacy credentials.
 
 ## Security tradeoff
 

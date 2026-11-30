@@ -8,13 +8,14 @@ import unittest
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "validate-terraform-auth.sh"
+SESSION = SCRIPT.with_name("terraform-session-context.sh")
 CLIENT_ID = "00000000-0000-0000-0000-000000000001"
 TENANT_ID = "00000000-0000-0000-0000-000000000002"
 SUBSCRIPTION_ID = "00000000-0000-0000-0000-000000000003"
 
 
 class TerraformOidcAuthentication(unittest.TestCase):
-    def run_script(self, *, reuse=False, existing_profile=False, **overrides):
+    def run_script(self, *, reuse=False, existing_profile=False, recorded=False, **overrides):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             runner_temp = root / "runner"
@@ -48,6 +49,10 @@ class TerraformOidcAuthentication(unittest.TestCase):
                 "ACTIONS_ID_TOKEN_REQUEST_URL": "https://example.invalid",
                 "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "fixture-request-token",
                 "GITHUB_ENV": str(output),
+                "GITHUB_REPOSITORY": "owner/repository",
+                "GITHUB_RUN_ID": "813",
+                "GITHUB_RUN_ATTEMPT": "2",
+                "GITHUB_JOB": "reviewed_apply",
                 "FIXTURE_ACCOUNT": json.dumps(account),
             }
             if reuse:
@@ -63,6 +68,11 @@ class TerraformOidcAuthentication(unittest.TestCase):
                     ARM_USE_AKS_WORKLOAD_IDENTITY="false",
                     ARM_ENVIRONMENT="public",
                 )
+            if recorded:
+                same_job = subprocess.run(
+                    ["bash", str(SESSION)], env=env, check=True, capture_output=True, text=True
+                )
+                env["TF_AZURE_OIDC_SESSION"] = same_job.stdout.strip()
             env.update(overrides)
             result = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True)
             self.assertFalse(output.exists(), "The preflight must leave the job environment unchanged")
@@ -103,15 +113,29 @@ class TerraformOidcAuthentication(unittest.TestCase):
                 self.assertNotIn("fixture-secret", result.stdout + result.stderr)
 
     def test_reuse_accepts_only_matching_provider_and_cli_context(self):
-        self.assertEqual(self.run_script(reuse=True, existing_profile=True).returncode, 0)
+        self.assertEqual(self.run_script(reuse=True, existing_profile=True, recorded=True).returncode, 0)
         for overrides in (
+            {"GITHUB_RUN_ATTEMPT": "3"},
+            {"GITHUB_JOB": "another_job"},
             {"ARM_USE_CLI": "true"},
             {"ARM_CLIENT_ID": TENANT_ID},
             {"FIXTURE_ACCOUNT": '{"user":{"type":"user"}}'},
         ):
             with self.subTest(overrides=overrides):
-                self.assertNotEqual(self.run_script(reuse=True, **overrides).returncode, 0)
+                self.assertNotEqual(self.run_script(reuse=True, existing_profile=True, recorded=True, **overrides).returncode, 0)
+
+    def test_matching_cli_metadata_without_recorded_oidc_login_is_rejected(self):
+        result = self.run_script(reuse=True, existing_profile=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Reuse requires the OIDC session", result.stderr)
 
     def test_unknown_auth_mode_and_invalid_reuse_fail(self):
         self.assertNotEqual(self.run_script(AUTH_MODE="auto").returncode, 0)
         self.assertNotEqual(self.run_script(REUSE_OIDC_SESSION="maybe").returncode, 0)
+        self.assertNotEqual(self.run_script(REUSE_OIDC_SESSION="").returncode, 0)
+
+    def test_direct_apply_signs_in_to_cli_after_native_init_and_before_claim(self):
+        manifest = (SCRIPT.parents[1] / "terraform-apply-saved" / "action.yml").read_text()
+        self.assertLess(manifest.index("Configure native Terraform OIDC"), manifest.index("Verify checkout and initialize"))
+        self.assertLess(manifest.index("Verify checkout and initialize"), manifest.index("Authenticate deployment identity with OIDC"))
+        self.assertLess(manifest.index("Authenticate deployment identity with OIDC"), manifest.index("Verify and claim reviewed plan"))
