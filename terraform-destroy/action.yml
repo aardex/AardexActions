@@ -103,7 +103,7 @@ runs:
         AUTH_MODE: ${{ inputs.auth-mode }}
         PRIVATE_MODULES_GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
-        bash "$GITHUB_ACTION_PATH/../azure-oidc-login/with-terraform-git-auth.sh" terraform init -upgrade -input=false
+        bash "${{ github.action_path }}/../azure-oidc-login/with-terraform-git-auth.sh" terraform init -upgrade -input=false
 
     - name: Terraform Validate
       shell: bash

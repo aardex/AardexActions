@@ -215,8 +215,8 @@ runs:
         AUTH_MODE: ${{ inputs.auth-mode }}
         PRIVATE_MODULES_GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
-        bash "$GITHUB_ACTION_PATH/../azure-oidc-login/with-terraform-git-auth.sh" \
-          bash "$GITHUB_ACTION_PATH/run-terraform.sh" init terraform init -upgrade -input=false
+        bash "${{ github.action_path }}/../azure-oidc-login/with-terraform-git-auth.sh" \
+          bash "${{ github.action_path }}/run-terraform.sh" init terraform init -upgrade -input=false
 
     - name: Terraform Validate
       if: ${{ inputs.execution-mode != 'reviewed-apply' }}
@@ -396,7 +396,7 @@ runs:
 
     - name: Apply reviewed saved plan with OIDC
       if: ${{ inputs.execution-mode == 'reviewed-apply' && inputs.auth-mode == 'oidc' }}
-      uses: aardex/AardexActions/terraform-apply-saved@301ab6e7eef5d7774735fb8b4ef5a688794fbaf4
+      uses: aardex/AardexActions/terraform-apply-saved@a70fb0a920bb573e9e2ea78552a4bd7de0529a62
       with:
         auth-mode: oidc
         reuse-oidc-session: 'true'
