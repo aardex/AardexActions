@@ -127,7 +127,7 @@ runs:
         EXPECTED_COMMIT: ${{ inputs.plan-commit }}
         EXPECTED_WORKSPACE: ${{ inputs.plan-workspace }}
         AUTH_MODE: ${{ inputs.auth-mode }}
-        PRIVATE_MODULES_GITHUB_TOKEN: ${{ inputs.auth-mode == 'oidc' && inputs.github-token || '' }}
+        PRIVATE_MODULES_GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
         umask 077
         [[ "$EXPECTED_COMMIT" =~ ^[0-9a-f]{40}$ && "$EXPECTED_WORKSPACE" =~ ^[A-Za-z0-9_.-]{1,100}$ ]] || exit 1
