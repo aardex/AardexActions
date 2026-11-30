@@ -1,0 +1,18 @@
+name: Azure OIDC login tests
+on:
+  pull_request:
+    paths: [azure-oidc-login/**, .github/workflows/azure-oidc-login.yml]
+  push:
+    branches: [main]
+    paths: [azure-oidc-login/**, .github/workflows/azure-oidc-login.yml]
+permissions:
+  contents: read
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s azure-oidc-login/tests -v
