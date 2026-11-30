@@ -10,7 +10,7 @@ The default `auth-mode: legacy` uses `azure-credentials` and the existing subscr
 
 ## OIDC authentication
 
-Set `auth-mode: oidc`, `azure-client-id`, `azure-tenant-id` and `azure-subscription`. Give the calling job `id-token: write` and prepare an empty `AZURE_CONFIG_DIR` under `RUNNER_TEMP`. Remove that directory at job exit. Supply the existing plan inputs and private module read token. OIDC mode rejects `azure-credentials` and inherited alternate Azure credentials.
+Set `auth-mode: oidc`, `azure-client-id`, `azure-tenant-id` and `azure-subscription`. Give the calling job `id-token: write` and prepare an empty `AZURE_CONFIG_DIR` under `RUNNER_TEMP`. Remove that directory at job exit. Supply the existing plan inputs and private module read token. The private module token is scoped to Terraform initialization and its Git subprocesses. OIDC mode rejects `azure-credentials` and inherited alternate Azure credentials.
 
 The shared [Azure OIDC login](../azure-oidc-login/README.md) configures CLI authentication and native OIDC for the AzureRM and AzureAD providers. The AzureRM backend must use Entra data-plane authentication. Keep the existing reviewed source, plan checksum, environment, storage, workspace and approval requirements.
 

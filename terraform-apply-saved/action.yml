@@ -103,6 +103,7 @@ runs:
         terraform_wrapper: false
 
     - name: Configure private module access
+      if: ${{ inputs.auth-mode == 'legacy' }}
       shell: bash
       env:
         PRIVATE_MODULES_GITHUB_TOKEN: ${{ inputs.github-token }}
@@ -125,6 +126,8 @@ runs:
       env:
         EXPECTED_COMMIT: ${{ inputs.plan-commit }}
         EXPECTED_WORKSPACE: ${{ inputs.plan-workspace }}
+        AUTH_MODE: ${{ inputs.auth-mode }}
+        PRIVATE_MODULES_GITHUB_TOKEN: ${{ inputs.auth-mode == 'oidc' && inputs.github-token || '' }}
       run: |
         umask 077
         [[ "$EXPECTED_COMMIT" =~ ^[0-9a-f]{40}$ && "$EXPECTED_WORKSPACE" =~ ^[A-Za-z0-9_.-]{1,100}$ ]] || exit 1
@@ -133,7 +136,8 @@ runs:
         root=${root%/}; root=${root:-.}
         [[ "$root" =~ ^[A-Za-z0-9_./-]{1,200}$ ]] || exit 1
         [[ "$actual_commit" == "$EXPECTED_COMMIT" ]] || { echo 'Checkout does not match the reviewed commit.' >&2; exit 1; }
-        bash "${{ github.action_path }}/../terraform-deploy/run-terraform.sh" init terraform init -upgrade -input=false
+        bash "$GITHUB_ACTION_PATH/../azure-oidc-login/with-terraform-git-auth.sh" \
+          bash "$GITHUB_ACTION_PATH/../terraform-deploy/run-terraform.sh" init terraform init -upgrade -input=false
         terraform workspace select "$EXPECTED_WORKSPACE" > workspace-result.txt 2>&1 || { echo 'Terraform workspace selection failed.' >&2; exit 1; }
         actual_workspace=$(terraform workspace show 2>/dev/null) || exit 1
         [[ "$actual_workspace" == "$EXPECTED_WORKSPACE" ]] || exit 1
