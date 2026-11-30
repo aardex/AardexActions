@@ -28,7 +28,7 @@ Do not set `apply: 'true'` without consumer-owned approval and explicit target/p
 
 ## OIDC authentication
 
-Set `auth-mode: oidc`, `azure-client-id`, `azure-tenant-id` and `azure-subscription`. Grant `id-token: write` to the calling job. Create an empty `AZURE_CONFIG_DIR` under `RUNNER_TEMP` before calling the action, and remove it at job exit even if a step fails. Run the action in its own OIDC job. The default `auth-mode: legacy` retains the existing `azure-credentials` contract. OIDC mode rejects client-secret inputs and alternate inherited Azure credentials.
+Set `auth-mode: oidc`, `azure-client-id`, `azure-tenant-id` and `azure-subscription`. Grant `id-token: write` to the calling job. Create an empty `AZURE_CONFIG_DIR` under `RUNNER_TEMP` before calling the action, and remove it at job exit even if a step fails. Run the action in its own OIDC job. The default `auth-mode: legacy` retains the existing `azure-credentials` contract. OIDC mode rejects client-secret inputs and alternate inherited Azure credentials. Private module Git authentication is scoped to Terraform initialization.
 
 ```yaml
 permissions:

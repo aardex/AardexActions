@@ -172,7 +172,7 @@ runs:
         terraform_wrapper: false
 
     - name: Configure Git credential URL
-      if: ${{ inputs.execution-mode != 'reviewed-apply' }}
+      if: ${{ inputs.execution-mode != 'reviewed-apply' && inputs.auth-mode == 'legacy' }}
       shell: bash
       env:
         PRIVATE_MODULES_GITHUB_TOKEN: ${{ inputs.github-token }}
@@ -211,7 +211,12 @@ runs:
       if: ${{ inputs.execution-mode != 'reviewed-apply' }}
       shell: bash
       working-directory: ${{ inputs.directory }}
-      run: bash "${{ github.action_path }}/run-terraform.sh" init terraform init -upgrade -input=false
+      env:
+        AUTH_MODE: ${{ inputs.auth-mode }}
+        PRIVATE_MODULES_GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: |
+        bash "$GITHUB_ACTION_PATH/../azure-oidc-login/with-terraform-git-auth.sh" \
+          bash "$GITHUB_ACTION_PATH/run-terraform.sh" init terraform init -upgrade -input=false
 
     - name: Terraform Validate
       if: ${{ inputs.execution-mode != 'reviewed-apply' }}
@@ -391,7 +396,7 @@ runs:
 
     - name: Apply reviewed saved plan with OIDC
       if: ${{ inputs.execution-mode == 'reviewed-apply' && inputs.auth-mode == 'oidc' }}
-      uses: aardex/AardexActions/terraform-apply-saved@f1fbb51d2ddd670fdfd5e3c0963b1ddbed2fbed9
+      uses: aardex/AardexActions/terraform-apply-saved@301ab6e7eef5d7774735fb8b4ef5a688794fbaf4
       with:
         auth-mode: oidc
         reuse-oidc-session: 'true'

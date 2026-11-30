@@ -25,6 +25,20 @@ class TerraformExecutionAuthentication(unittest.TestCase):
                 self.assertEqual(text.count(OIDC_LOGIN), 1)
                 self.assertIn("inputs.auth-mode == 'oidc'", step(text, "Authenticate deployment identity with OIDC"))
 
+    def test_oidc_keeps_runner_global_git_config_untouched(self):
+        cases = (
+            ("terraform-deploy", "Configure Git credential URL", "Terraform Init"),
+            ("terraform-destroy", "Configure Git credential URL", "Terraform Init"),
+            ("terraform-apply-saved", "Configure private module access", "Verify checkout and initialize"),
+        )
+        for name, legacy_config, init in cases:
+            with self.subTest(name=name):
+                text = action(name)
+                self.assertIn("inputs.auth-mode == 'legacy'", step(text, legacy_config))
+                init_step = step(text, init)
+                self.assertIn("with-terraform-git-auth.sh", init_step)
+                self.assertIn("PRIVATE_MODULES_GITHUB_TOKEN: ${{ inputs.github-token }}", init_step)
+
     def test_reviewed_apply_does_not_repeat_oidc_login(self):
         deploy = action("terraform-deploy")
         old_delegate = step(deploy, "Apply reviewed saved plan")
