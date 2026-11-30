@@ -72,9 +72,10 @@ runs:
         echo "ARM_TENANT_ID=$(echo '${{ inputs.azure-credentials }}' | jq -r .tenantId)" >> $GITHUB_ENV
 
     - name: Setup Terraform
-      uses: hashicorp/setup-terraform@v3
+      uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
       with:
         terraform_version: 1.13.3
+        terraform_wrapper: ${{ inputs.auth-mode == 'legacy' }}
 
     - name: Configure Git credential URL
       if: ${{ inputs.auth-mode == 'legacy' }}
@@ -83,7 +84,7 @@ runs:
         git config --global url."https://${{ inputs.github-token }}@github.com/".insteadOf "https://github.com/"
 
     - name: Create terraform.tfvars from input
-      if: ${{ inputs.tfvars-content && inputs.tfvars-content != '' }}
+      if: ${{ inputs.auth-mode == 'legacy' && inputs.tfvars-content != '' }}
       shell: bash
       working-directory: ${{ inputs.directory }}
       env:
@@ -96,30 +97,61 @@ runs:
         printf '%s\n' "$TFVARS_CONTENT" > terraform.tfvars
         echo "✅ terraform.tfvars created successfully"
 
+    - name: Prepare private OIDC destroy files
+      if: ${{ inputs.auth-mode == 'oidc' }}
+      id: destroy_files
+      shell: bash
+      env:
+        TFVARS_CONTENT: ${{ inputs.tfvars-content }}
+      run: |
+        umask 077
+        scratch=$(mktemp -d "$RUNNER_TEMP/terraform-destroy.XXXXXX")
+        printf 'directory=%s\n' "$scratch" >> "$GITHUB_OUTPUT"
+        if [[ -n "$TFVARS_CONTENT" ]]; then
+          printf '%s\n' "$TFVARS_CONTENT" > "$scratch/terraform.tfvars"
+        fi
+
     - name: Terraform Init
       shell: bash
       working-directory: ${{ inputs.directory }}
       env:
         AUTH_MODE: ${{ inputs.auth-mode }}
         PRIVATE_MODULES_GITHUB_TOKEN: ${{ inputs.github-token }}
+        DESTROY_FILES: ${{ steps.destroy_files.outputs.directory }}
       run: |
-        bash "${{ github.action_path }}/../azure-oidc-login/with-terraform-git-auth.sh" terraform init -upgrade -input=false
+        command=(bash "$GITHUB_ACTION_PATH/../azure-oidc-login/with-terraform-git-auth.sh" terraform init -upgrade -input=false)
+        if [[ "$AUTH_MODE" == oidc ]]; then
+          if ! "${command[@]}" > "$DESTROY_FILES/init.txt" 2>&1; then
+            echo 'Terraform destroy initialization failed.' >&2
+            exit 1
+          fi
+        else
+          "${command[@]}"
+        fi
 
     - name: Terraform Validate
       shell: bash
       working-directory: ${{ inputs.directory }}
-      run: terraform validate -no-color
+      env:
+        AUTH_MODE: ${{ inputs.auth-mode }}
+        DESTROY_FILES: ${{ steps.destroy_files.outputs.directory }}
+      run: |
+        if [[ "$AUTH_MODE" == oidc ]]; then
+          if ! terraform validate -no-color > "$DESTROY_FILES/validate.txt" 2>&1; then
+            echo 'Terraform destroy validation failed.' >&2
+            exit 1
+          fi
+        else
+          terraform validate -no-color
+        fi
 
     - name: Terraform Plan Destroy
-      id: destroy_plan
+      if: ${{ inputs.auth-mode == 'legacy' }}
       shell: bash
       working-directory: ${{ inputs.directory }}
       env:
-        AUTH_MODE: ${{ inputs.auth-mode }}
         PLAN_ARGS: ${{ inputs.plan-args }}
       run: |
-        if [[ "$AUTH_MODE" == oidc ]]; then umask 077; fi
-
         if [ -f "terraform.tfvars" ]; then
           echo "✅ terraform.tfvars found, using it."
           CMD=(terraform plan -destroy -input=false -no-color -var-file="terraform.tfvars")
@@ -135,6 +167,17 @@ runs:
 
         CMD+=(-out=tfdestroy.tfplan)
         "${CMD[@]}" > result.txt 2>&1
+
+    - name: Terraform Plan Destroy with OIDC
+      if: ${{ inputs.auth-mode == 'oidc' }}
+      id: oidc_destroy_plan
+      shell: bash
+      working-directory: ${{ inputs.directory }}
+      env:
+        PLAN_ARGS: ${{ inputs.plan-args }}
+        DESTROY_FILES: ${{ steps.destroy_files.outputs.directory }}
+      run: |
+        bash "$GITHUB_ACTION_PATH/plan-oidc-destroy.sh"
 
     - name: Terraform Show Destroy Plan
       if: ${{ always() && inputs.auth-mode == 'legacy' }}
@@ -154,11 +197,13 @@ runs:
         retention-days: 15
 
     - name: Summarize OIDC destroy plan
-      if: ${{ inputs.auth-mode == 'oidc' && steps.destroy_plan.outcome == 'success' }}
+      if: ${{ inputs.auth-mode == 'oidc' && steps.oidc_destroy_plan.outcome == 'success' }}
       shell: bash
       working-directory: ${{ inputs.directory }}
+      env:
+        DESTROY_FILES: ${{ steps.destroy_files.outputs.directory }}
       run: |
-        count=$(terraform show -json tfdestroy.tfplan 2>/dev/null |
+        count=$(terraform show -json "$DESTROY_FILES/tfdestroy.tfplan" 2>/dev/null |
           jq -er '[.resource_changes[]? | select(.change.actions | index("delete"))] | length' 2>/dev/null) || {
           echo 'Terraform destroy plan summary failed.' >&2
           exit 1
@@ -171,10 +216,10 @@ runs:
       working-directory: ${{ inputs.directory }}
       env:
         AUTH_MODE: ${{ inputs.auth-mode }}
+        DESTROY_FILES: ${{ steps.destroy_files.outputs.directory }}
       run: |
         if [[ "$AUTH_MODE" == oidc ]]; then
-          umask 077
-          if ! terraform apply -input=false -auto-approve tfdestroy.tfplan > result.txt 2>&1; then
+          if ! terraform apply -input=false -auto-approve "$DESTROY_FILES/tfdestroy.tfplan" > "$DESTROY_FILES/apply.txt" 2>&1; then
             echo 'Terraform destroy failed.' >&2
             exit 1
           fi
@@ -183,7 +228,11 @@ runs:
         fi
 
     - name: Remove local OIDC destroy files
-      if: ${{ always() && inputs.auth-mode == 'oidc' && steps.destroy_plan.outcome != 'skipped' }}
+      if: ${{ always() && steps.destroy_files.outputs.directory != '' }}
       shell: bash
-      working-directory: ${{ inputs.directory }}
-      run: rm -f -- tfdestroy.tfplan result.txt
+      env:
+        DESTROY_FILES: ${{ steps.destroy_files.outputs.directory }}
+      run: |
+        if [[ "$DESTROY_FILES" == "$RUNNER_TEMP"/terraform-destroy.* ]]; then
+          rm -rf -- "$DESTROY_FILES"
+        fi

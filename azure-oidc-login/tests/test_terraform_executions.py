@@ -65,4 +65,6 @@ class TerraformExecutionAuthentication(unittest.TestCase):
         self.assertIn("plan -destroy", step(destroy, "Terraform Plan Destroy"))
         self.assertIn("inputs.auth-mode == 'oidc'", step(destroy, "Summarize OIDC destroy plan"))
         self.assertIn("inputs.apply == 'true'", step(destroy, "Terraform Apply Destroy"))
-        self.assertIn("rm -f -- tfdestroy.tfplan result.txt", step(destroy, "Remove local OIDC destroy files"))
+        self.assertIn("terraform_wrapper: ${{ inputs.auth-mode == 'legacy' }}", step(destroy, "Setup Terraform"))
+        self.assertIn('mktemp -d "$RUNNER_TEMP/terraform-destroy.XXXXXX"', step(destroy, "Prepare private OIDC destroy files"))
+        self.assertIn('rm -rf -- "$DESTROY_FILES"', step(destroy, "Remove local OIDC destroy files"))

@@ -166,7 +166,7 @@ runs:
 
     - name: Setup Terraform
       if: ${{ inputs.execution-mode != 'reviewed-apply' }}
-      uses: hashicorp/setup-terraform@v3
+      uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
       with:
         terraform_version: 1.13.3
         terraform_wrapper: false
@@ -367,7 +367,7 @@ runs:
 
     - name: Checkout reviewed commit
       if: ${{ inputs.execution-mode == 'reviewed-apply' }}
-      uses: actions/checkout@v6
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       with:
         ref: ${{ steps.reviewed_plan.outputs.commit }}
         token: ${{ github.token }}

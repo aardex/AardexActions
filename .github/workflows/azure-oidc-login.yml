@@ -7,7 +7,7 @@ on:
       - 'terraform-deploy/action.yml'
       - 'terraform-deploy/run-terraform.sh'
       - 'terraform-deploy/tests/**'
-      - 'terraform-destroy/action.yml'
+      - 'terraform-destroy/**'
       - '.github/workflows/azure-oidc-login.yml'
   push:
     branches: [main]
@@ -17,7 +17,7 @@ on:
       - 'terraform-deploy/action.yml'
       - 'terraform-deploy/run-terraform.sh'
       - 'terraform-deploy/tests/**'
-      - 'terraform-destroy/action.yml'
+      - 'terraform-destroy/**'
       - '.github/workflows/azure-oidc-login.yml'
 permissions:
   contents: read

@@ -38,4 +38,4 @@ permissions:
 
 The shared [Azure OIDC login](../azure-oidc-login/README.md) authenticates Azure CLI and configures native OIDC for both Terraform providers. The AzureRM backend requires the matching Entra data-plane authentication and scoped Blob permissions. Protect the exact GitHub environment and review the resource scopes before dispatch.
 
-OIDC destroy reports the number of resource deletions and keeps the full plan local. The local plan and captured diagnostics are removed at completion. Legacy destroy retains its existing artifact behavior. Use the existing workflow approval before selecting `apply: true`.
+OIDC destroy reports the number of resource deletions. It invokes the Terraform binary directly, captures diagnostics without publishing them, and stores the plan, supplied variables and diagnostics in a private temporary directory removed at job completion. Legacy destroy retains its existing artifact behavior. Use the existing workflow approval before selecting `apply: true`.
