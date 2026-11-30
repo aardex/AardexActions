@@ -141,13 +141,14 @@ runs:
         OIDC_SUBSCRIPTION_ID: ${{ inputs.azure-subscription }}
       run: bash "$GITHUB_ACTION_PATH/../azure-oidc-login/validate-terraform-auth.sh"
 
-    - name: Authenticate deployment identity with OIDC
+    - name: Configure native Terraform OIDC
       if: ${{ inputs.auth-mode == 'oidc' }}
-      uses: aardex/AardexActions/azure-oidc-login@3e058968587702ad170e06708d586fce4335064d
-      with:
-        client-id: ${{ inputs.azure-client-id }}
-        tenant-id: ${{ inputs.azure-tenant-id }}
-        subscription-id: ${{ inputs.azure-subscription }}
+      shell: bash
+      env:
+        OIDC_CLIENT_ID: ${{ inputs.azure-client-id }}
+        OIDC_TENANT_ID: ${{ inputs.azure-tenant-id }}
+        OIDC_SUBSCRIPTION_ID: ${{ inputs.azure-subscription }}
+      run: bash "$GITHUB_ACTION_PATH/../azure-oidc-login/prepare-env.sh"
 
     - name: Login to Azure
       if: ${{ inputs.execution-mode != 'reviewed-apply' && inputs.auth-mode == 'legacy' }}
@@ -212,6 +213,7 @@ runs:
       shell: bash
       working-directory: ${{ inputs.directory }}
       env:
+        TERRAFORM_PRIVATE_DIAGNOSTICS: ${{ inputs.auth-mode == 'oidc' }}
         AUTH_MODE: ${{ inputs.auth-mode }}
         PRIVATE_MODULES_GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
@@ -222,6 +224,8 @@ runs:
       if: ${{ inputs.execution-mode != 'reviewed-apply' }}
       shell: bash
       working-directory: ${{ inputs.directory }}
+      env:
+        TERRAFORM_PRIVATE_DIAGNOSTICS: ${{ inputs.auth-mode == 'oidc' }}
       run: bash "${{ github.action_path }}/run-terraform.sh" validate terraform validate -no-color
 
     - name: Terraform Plan
@@ -230,6 +234,7 @@ runs:
       shell: bash
       working-directory: ${{ inputs.directory }}
       env:
+        TERRAFORM_PRIVATE_DIAGNOSTICS: ${{ inputs.auth-mode == 'oidc' }}
         PLAN_ARGS: ${{ inputs.plan-args }}
       run: |
         rm -f tfplan.tfplan result.txt
@@ -300,6 +305,25 @@ runs:
           *) echo 'Unsupported plan summary mode; secure publication stopped.' >&2; exit 1 ;;
         esac
 
+    - name: Authenticate deployment identity with OIDC
+      if: ${{ inputs.auth-mode == 'oidc' }}
+      uses: aardex/AardexActions/azure-oidc-login@3e058968587702ad170e06708d586fce4335064d
+      with:
+        client-id: ${{ inputs.azure-client-id }}
+        tenant-id: ${{ inputs.azure-tenant-id }}
+        subscription-id: ${{ inputs.azure-subscription }}
+
+    - name: Record the OIDC session for reviewed apply
+      if: ${{ inputs.auth-mode == 'oidc' && inputs.execution-mode == 'reviewed-apply' }}
+      shell: bash
+      env:
+        OIDC_CLIENT_ID: ${{ inputs.azure-client-id }}
+        OIDC_TENANT_ID: ${{ inputs.azure-tenant-id }}
+        OIDC_SUBSCRIPTION_ID: ${{ inputs.azure-subscription }}
+      run: |
+        context=$(bash "$GITHUB_ACTION_PATH/../azure-oidc-login/terraform-session-context.sh")
+        printf 'TF_AZURE_OIDC_SESSION=%s\n' "$context" >> "$GITHUB_ENV"
+
     - name: Store reviewed plan
       id: store
       if: ${{ inputs.plan-storage == 'azure-blob' && steps.plan.outcome == 'success' }}
@@ -322,6 +346,8 @@ runs:
       if: ${{ success() && inputs.execution-mode == 'legacy' && steps.plan.outcome == 'success' && inputs.apply == 'true' }}
       shell: bash
       working-directory: ${{ inputs.directory }}
+      env:
+        TERRAFORM_PRIVATE_DIAGNOSTICS: ${{ inputs.auth-mode == 'oidc' }}
       run: bash "${{ github.action_path }}/run-terraform.sh" apply terraform apply -input=false -auto-approve tfplan.tfplan
 
     - name: Summarize Terraform apply
@@ -396,7 +422,7 @@ runs:
 
     - name: Apply reviewed saved plan with OIDC
       if: ${{ inputs.execution-mode == 'reviewed-apply' && inputs.auth-mode == 'oidc' }}
-      uses: aardex/AardexActions/terraform-apply-saved@a70fb0a920bb573e9e2ea78552a4bd7de0529a62
+      uses: aardex/AardexActions/terraform-apply-saved@8eb1a8868125b1872b5aa520dfed9424dab32322
       with:
         auth-mode: oidc
         reuse-oidc-session: 'true'

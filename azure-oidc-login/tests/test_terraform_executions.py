@@ -51,6 +51,12 @@ class TerraformExecutionAuthentication(unittest.TestCase):
         self.assertIn("reuse-oidc-session: 'true'", new_delegate)
         self.assertNotIn("azure-credentials", new_delegate)
         self.assertIn("inputs.auth-mode == 'legacy'", step(deploy, "Authenticate for reviewed plan lookup"))
+        self.assertLess(deploy.index("Authenticate deployment identity with OIDC"), deploy.index("Record the OIDC session for reviewed apply"))
+        self.assertLess(deploy.index("Record the OIDC session for reviewed apply"), deploy.index("Resolve reviewed plan metadata"))
+        self.assertLess(deploy.index("Terraform Plan"), deploy.index("Authenticate deployment identity with OIDC"))
+        self.assertLess(deploy.index("Authenticate deployment identity with OIDC"), deploy.index("Store reviewed plan"))
+        self.assertRegex(step(deploy, "Setup Terraform"), r"hashicorp/setup-terraform@[0-9a-f]{40}\b")
+        self.assertRegex(step(deploy, "Checkout reviewed commit"), r"actions/checkout@[0-9a-f]{40}\b")
 
         saved = action("terraform-apply-saved")
         self.assertIn("inputs.reuse-oidc-session == 'false'", step(saved, "Authenticate deployment identity with OIDC"))
