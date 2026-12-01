@@ -15,7 +15,7 @@ An attested index points to one runnable `linux/amd64` manifest and the native B
   Package auth uses the existing `nuget_pat` BuildKit secret during restore.
 - The publisher generates SPDX and unsigned SLSA v1 in minimal mode, scans the exact remote runtime digest
   with blocking Trivy HIGH/CRITICAL including unfixed findings, and verifies native ACR root and unique-tag
-  protections. Use `trivy-ignore-file` for explicitly reviewed and expiring YAML exceptions. See the
+  protections. Use `trivy-ignore-file` for tracked, explicitly reviewed and expiring YAML exceptions. See the
   [Trivy contract](../trivy-scan/README.md) for rule, exact path, review statement and expiry.
 - The publisher serializes attempts for the same image within the caller repository. Use a single authorized
   publisher for each ACR repository. A registry-authorized manifest miss permits building. A present tag is

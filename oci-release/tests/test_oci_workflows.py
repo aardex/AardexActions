@@ -186,22 +186,29 @@ class Publish(Step):
         self.assertEqual(0, self.run_step(self.WF, 'Validate inputs', BUILD_ARGS='A=1', **base).returncode)
         self.assertNotEqual(0, self.run_step(self.WF, 'Validate inputs', BUILD_ARGS='A=1\n NUGET_PAT=x', **base).returncode)
 
-    def test_strict_checkout_rejects_an_outside_dockerfile(self):
+    def test_strict_checkout_rejects_outside_dockerfiles_and_exceptions(self):
         env = {'PATH': os.environ['PATH'], 'HOME': str(self.dir), 'GIT_CONFIG_NOSYSTEM': '1'}
         def git(*args):
             return subprocess.check_output(['git', *args], cwd=self.dir, env=env, text=True).strip()
 
         git('init', '-q')
         (self.dir / 'Dockerfile').write_text('FROM scratch')
-        git('add', 'Dockerfile', 'output')
+        (self.dir / 'ignore.yaml').write_text('vulnerabilities: []\n')
+        git('add', 'Dockerfile', 'ignore.yaml', 'output')
         git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Fixture')
         sha = git('rev-parse', 'HEAD')
         env = {'VERSION': '', 'EXPECTED': sha, 'POLICY': 'strict', 'IMAGE': 'fixture',
-               'CONTEXT': '.', 'GITHUB_RUN_ATTEMPT': '1'}
+               'CONTEXT': '.', 'GITHUB_RUN_ATTEMPT': '1', 'TRIVY_IGNORE': ''}
         outside = self.run_step(self.WF, 'Resolve exact source and unique tag', DOCKERFILE='../Dockerfile', **env)
         self.assertNotEqual(0, outside.returncode)
         self.assertEqual({}, self.outputs())
-        local = self.run_step(self.WF, 'Resolve exact source and unique tag', DOCKERFILE='Dockerfile', **env)
+        outside_exception = self.run_step(
+            self.WF, 'Resolve exact source and unique tag', DOCKERFILE='Dockerfile',
+            **{**env, 'TRIVY_IGNORE': '../ignore.yaml'})
+        self.assertNotEqual(0, outside_exception.returncode)
+        self.assertEqual({}, self.outputs())
+        local = self.run_step(self.WF, 'Resolve exact source and unique tag', DOCKERFILE='Dockerfile',
+                              **{**env, 'TRIVY_IGNORE': 'ignore.yaml'})
         self.assertEqual(0, local.returncode, local.stderr)
         self.assertEqual(env['EXPECTED'], self.outputs()['sha'])
 

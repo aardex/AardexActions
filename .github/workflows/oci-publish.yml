@@ -195,6 +195,7 @@ jobs:
           IMAGE: ${{ inputs.image-name }}
           CONTEXT: ${{ inputs.context }}
           DOCKERFILE: ${{ inputs.dockerfile }}
+          TRIVY_IGNORE: ${{ inputs.trivy-ignore-file }}
         run: |
           set -euo pipefail
           sha="$(git rev-parse HEAD)"
@@ -203,24 +204,31 @@ jobs:
             checkout_status="$(git status --porcelain --untracked-files=all)" || exit 1
             [[ -z "$checkout_status" ]] ||
               { echo 'Strict publication requires a clean source checkout.' >&2; exit 1; }
-            python3 - "$CONTEXT" "$DOCKERFILE" <<'PYTHON' || exit 1
+            python3 - "$CONTEXT" "$DOCKERFILE" "$TRIVY_IGNORE" <<'PYTHON' || exit 1
           from pathlib import Path
           import subprocess
           import sys
 
           root = Path.cwd().resolve()
-          try:
-              context, dockerfile = map(Path, sys.argv[1:])
-              if context.is_absolute() or dockerfile.is_absolute():
+
+          def tracked_file(value):
+              path = Path(value)
+              if path.is_absolute() or not path.is_file():
                   raise ValueError()
-              relative_file = dockerfile.resolve(strict=True).relative_to(root)
-              context.resolve(strict=True).relative_to(root)
-              if not context.is_dir() or not dockerfile.is_file():
-                  raise ValueError()
-              subprocess.run(["git", "ls-files", "--error-unmatch", "--", str(relative_file)],
+              relative = path.resolve(strict=True).relative_to(root)
+              subprocess.run(["git", "--literal-pathspecs", "ls-files", "--error-unmatch", "--", str(relative)],
                              check=True, capture_output=True)
+
+          try:
+              context = Path(sys.argv[1])
+              if context.is_absolute() or not context.is_dir():
+                  raise ValueError()
+              context.resolve(strict=True).relative_to(root)
+              tracked_file(sys.argv[2])
+              if sys.argv[3]:
+                  tracked_file(sys.argv[3])
           except (ValueError, OSError, subprocess.SubprocessError):
-              sys.exit("Strict publication requires a repository-relative context and a tracked Dockerfile.")
+              sys.exit("Strict publication requires a repository context, tracked Dockerfile and tracked exception file.")
           PYTHON
           fi
           short="${sha:0:12}"
