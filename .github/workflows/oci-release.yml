@@ -1,10 +1,10 @@
 name: OCI release CI
 on:
   pull_request:
-    paths: [.github/workflows/oci-*.yml, oci-release/**, trivy-scan/**, scripts/resolve_scan_config.sh, release-management/manifest.py, release-management/release-manifest.schema.json]
+    paths: [.github/workflows/oci-*.yml, oci-release/**, trivy-scan/**, scripts/resolve_scan_config.sh, scripts/sarif_summary.py, release-management/manifest.py, release-management/release-manifest.schema.json]
   push:
     branches: [main]
-    paths: [.github/workflows/oci-*.yml, oci-release/**, trivy-scan/**, scripts/resolve_scan_config.sh, release-management/manifest.py, release-management/release-manifest.schema.json]
+    paths: [.github/workflows/oci-*.yml, oci-release/**, trivy-scan/**, scripts/resolve_scan_config.sh, scripts/sarif_summary.py, release-management/manifest.py, release-management/release-manifest.schema.json]
   workflow_dispatch:
 permissions:
   contents: read

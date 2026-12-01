@@ -1,22 +1,52 @@
-"""Classify a completed Trivy image scan and identify the exact retained report."""
+"""Check image exceptions and record the result of the native Trivy scan."""
 
+from datetime import date
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from sarif_summary import read_runs
 
 
 def digest(path):
     return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def validate_ignore(value):
+    # The upstream action splits this argument. Keep it a single, literal YAML path.
+    path = Path(value)
+    if (not re.fullmatch(r"[.A-Za-z0-9_][A-Za-z0-9_./-]*\.ya?ml", value)
+            or ".." in path.parts or not path.resolve(strict=True).is_relative_to(Path.cwd())):
+        raise ValueError("Use one source-relative Trivy ignore YAML filename without separators or globs.")
+
+    data = json.loads(subprocess.run(["yq", "-o=json", ".", value],
+                                    capture_output=True, check=True, timeout=15).stdout)
+    if set(data) - {"vulnerabilities", "misconfigurations", "secrets"} or any(
+        data.get(section, []) != [] for section in ("misconfigurations", "secrets")
+    ):
+        raise ValueError("Image exceptions must be in the Trivy vulnerabilities list.")
+    for item in data.get("vulnerabilities", []):
+        if (set(item) != {"id", "paths", "statement", "expired_at"}
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", item["id"])
+                or not isinstance(item["paths"], list) or not item["paths"]
+                or any(not name.strip() or re.search(r"[*?\[\]{}]", name) for name in item["paths"])
+                or not item["statement"].strip()
+                or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", item["expired_at"])):
+            raise ValueError("Image exceptions need an ID, literal paths, review statement and expiry.")
+        date.fromisoformat(item["expired_at"])  # Trivy applies the expiry itself.
+
+
 def classify(report, outcome, image_ref):
     if outcome != "success":
         return "error"
     try:
-        sarif = json.loads(report.read_bytes())
-        runs = sarif["runs"]
-        if sarif["version"] != "2.1.0" or not isinstance(runs, list) or not runs:
+        runs = read_runs(report)
+        if not runs:
             return "error"
         expected_digest = image_ref.rsplit("@", 1)[1]
         for run in runs:
@@ -32,11 +62,17 @@ def classify(report, outcome, image_ref):
         ):
             return "error"
         return "findings" if any(results) else "passed"
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return "error"
 
 
 def main():
+    if len(sys.argv) == 2:
+        try:
+            validate_ignore(sys.argv[1])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+            sys.exit("Image exceptions require one source-relative YAML file with scoped, reviewed, expiring vulnerabilities.")
+        return
     report = Path(os.environ["REPORT"])
     result = classify(report, os.environ["SCAN_OUTCOME"], os.environ["IMAGE_REF"])
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
