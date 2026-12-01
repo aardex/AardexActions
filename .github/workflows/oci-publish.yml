@@ -56,6 +56,11 @@ on:
         required: false
         type: string
         default: report
+      require-immutable-lock:
+        description: Require the published digest to remain readable and prohibit overwrite and deletion
+        required: false
+        type: boolean
+        default: false
       runs-on:
         description: JSON runs-on value. The default private runner group reaches the registry over Private Link.
         required: false
@@ -74,6 +79,9 @@ on:
         description: Read-only package token, only when nuget-secret is true
         required: false
     outputs:
+      immutable-lock-verified:
+        description: Whether the exact digest passed the opt-in ACR lock readback
+        value: ${{ jobs.publish.outputs.immutable-lock-verified }}
       image-ref:
         description: Content-addressed reference <registry>/<image-name>@sha256:<digest>
         value: ${{ jobs.publish.outputs.image-ref }}
@@ -99,11 +107,12 @@ jobs:
     environment: ${{ inputs.credential-environment }}
     timeout-minutes: 60
     outputs:
-      image-ref: ${{ steps.result.outputs.image-ref }}
-      digest: ${{ steps.result.outputs.digest }}
+      image-ref: ${{ (!inputs.require-immutable-lock || steps.lock.outputs.verified == 'true') && steps.result.outputs.image-ref || '' }}
+      digest: ${{ (!inputs.require-immutable-lock || steps.lock.outputs.verified == 'true') && steps.result.outputs.digest || '' }}
       tag: ${{ steps.plan.outputs.tag }}
       source-sha: ${{ steps.plan.outputs.sha }}
-      manifest-data: ${{ steps.result.outputs.manifest-data }}
+      manifest-data: ${{ (!inputs.require-immutable-lock || steps.lock.outputs.verified == 'true') && steps.result.outputs.manifest-data || '' }}
+      immutable-lock-verified: ${{ steps.lock.outputs.verified || 'false' }}
     steps:
       - name: Validate inputs
         env:
@@ -236,15 +245,29 @@ jobs:
 
       - name: Protect the published digest from deletion and overwrite
         id: lock
-        continue-on-error: true
+        continue-on-error: ${{ !inputs.require-immutable-lock }}
         env:
           REGISTRY: ${{ inputs.registry }}
           IMAGE: ${{ inputs.image-name }}
           DIGEST: ${{ steps.result.outputs.digest }}
+          REQUIRE_IMMUTABLE_LOCK: ${{ inputs.require-immutable-lock }}
         run: |
           set -euo pipefail
-          az acr repository update --name "${REGISTRY%%.*}" --image "$IMAGE@$DIGEST" \
+          registry="${REGISTRY%%.*}"
+          manifest="$IMAGE@$DIGEST"
+          az acr repository update --name "$registry" --image "$manifest" \
             --delete-enabled false --write-enabled false --only-show-errors --output none
+          if [[ "$REQUIRE_IMMUTABLE_LOCK" == 'true' ]]; then
+            if ! az acr repository show --name "$registry" --image "$manifest" --only-show-errors --output json |
+              jq -es --arg digest "$DIGEST" 'length == 1 and (.[0] | .digest == $digest and
+                .changeableAttributes.readEnabled == true and
+                .changeableAttributes.writeEnabled == false and
+                .changeableAttributes.deleteEnabled == false)' >/dev/null 2>&1; then
+              echo 'ACR did not confirm a readable, write-protected and delete-protected manifest for this digest.' >&2
+              exit 1
+            fi
+            echo 'verified=true' >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Scan the published digest
         if: inputs.vulnerability-gate != 'off'
@@ -264,6 +287,8 @@ jobs:
           SHA: ${{ steps.plan.outputs.sha }}
           REUSED: ${{ steps.existing.outputs.found }}
           LOCKED: ${{ steps.lock.outcome }}
+          LOCK_VERIFIED: ${{ steps.lock.outputs.verified || 'false' }}
+          REQUIRE_IMMUTABLE_LOCK: ${{ inputs.require-immutable-lock }}
           GATE: ${{ inputs.vulnerability-gate }}
         run: |
           {
@@ -276,9 +301,14 @@ jobs:
             echo "| Unique tag | \`$TAG\` |"
             echo "| Reused existing image | \`${REUSED:-false}\` |"
             echo "| Delete/overwrite lock | \`$LOCKED\` |"
+            echo "| Immutable lock verified | \`$LOCK_VERIFIED\` |"
             echo "| Vulnerability gate | \`$GATE\` |"
             echo
-            echo 'Promote this exact reference; do not rebuild per environment.'
+            if [[ "$REQUIRE_IMMUTABLE_LOCK" == 'true' && "$LOCK_VERIFIED" != 'true' ]]; then
+              echo 'The digest is held pending successful lock verification.'
+            else
+              echo 'Promote this exact reference; do not rebuild per environment.'
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Sign out
