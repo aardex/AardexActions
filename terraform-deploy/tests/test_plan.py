@@ -400,25 +400,32 @@ esac
 
 class LocalTerraformTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('terraform'), 'Terraform is not installed')
-    def test_real_failed_plan_reports_diagnostic(self):
+    def test_real_failed_plan_redacts_diagnostics(self):
         # Invalid local configuration; no providers, backend, credentials or apply.
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            (root / 'main.tf').write_text('this is invalid terraform\n')
+            marker = 'synthetic-private-diagnostic'
+            source = f'{marker}.tf'
+            (root / source).write_text('this is invalid terraform\n')
             (root / 'terraform.rc').write_text('disable_checkpoint = true\n')
-            env = {key: value for key, value in os.environ.items()
-                   if not key.startswith(('TF_', 'ARM_', 'AWS_', 'GOOGLE_'))}
-            env.update(HOME=temp, TF_CLI_CONFIG_FILE=str(root / 'terraform.rc'),
-                       TF_IN_AUTOMATION='1', PLAN_ARGS='', ACTION_PATH=str(ACTION),
+            env = dict(PATH=os.environ['PATH'], HOME=temp, TMPDIR=temp,
+                       TF_CLI_CONFIG_FILE=str(root / 'terraform.rc'), TF_IN_AUTOMATION='1',
+                       PLAN_ARGS='', ACTION_PATH=str(ACTION),
                        GITHUB_STEP_SUMMARY=str(root / 'summary'), RUNNER_TEMP=temp)
             result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', run_block('Terraform Plan')],
                                     cwd=root, env=env, capture_output=True, text=True)
-            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.returncode, 1)
             summary = (root / 'summary').read_text()
-            self.assertIn('<details>', summary)
-            self.assertIn('Error:', summary)
-            self.assertIn('main.tf', summary)
-            self.assertNotIn('Error:', result.stdout + result.stderr)
+            self.assertIn('### Terraform plan failed', summary)
+            self.assertIn('Exit status 1.', summary)
+            self.assertRegex(summary, r'Captured Terraform stderr \([1-9][0-9]* bytes\) stays on the runner\.')
+            self.assertIn('Terraform plan failed (exit status 1).', result.stdout)
+            local_diagnostics = (root / 'result.txt').read_text()
+            self.assertIn('Error:', local_diagnostics)
+            self.assertIn(source, local_diagnostics)
+            published = summary + result.stdout + result.stderr
+            for private in (marker, 'Error:', '<details>'):
+                self.assertNotIn(private, published)
             self.assertFalse((root / 'tfplan.tfplan').exists())
             self.assertFalse((root / 'terraform.tfstate').exists())
 
