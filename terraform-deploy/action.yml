@@ -352,7 +352,7 @@ runs:
     # saved-apply action so it remains independent of the reviewed checkout.
     - name: Apply reviewed saved plan
       if: ${{ inputs.execution-mode == 'reviewed-apply' }}
-      uses: aardex/AardexActions/terraform-apply-saved@e1f3a70539e26524f3cecf5b0c62b216c7f2f724
+      uses: aardex/AardexActions/terraform-apply-saved@61d6f843d3c6dda542260ab5301a98d5d7fa0d84
       with:
         azure-credentials: ${{ inputs.azure-credentials }}
         azure-subscription: ${{ inputs.azure-subscription }}
