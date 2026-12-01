@@ -5,9 +5,9 @@ import io
 import json
 from pathlib import Path
 import sys
+from subprocess import CompletedProcess
 import unittest
 from unittest.mock import patch
-from urllib.error import HTTPError, URLError
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -121,33 +121,48 @@ class OCIInspection(unittest.TestCase):
             registry.inspect(store, root, SOURCE + "-other", SHA, strict=True)
 
     def test_only_confirmed_missing_tag_can_trigger_a_build(self):
-        client = object.__new__(registry.Registry)
-        client.base, client.token = Store.base, "synthetic-token"
-        cases = [(404, "MANIFEST_UNKNOWN", True), (404, "NAME_UNKNOWN", True),
-                 (404, "DENIED", False), (401, "UNAUTHORIZED", False), (500, "UNKNOWN", False)]
-        for status, code, missing in cases:
+        client = registry.Registry(HOST, REPOSITORY)
+        url = client.base + "/manifests/fixture"
+        for status, code, missing in [
+            ("404 Not Found", "MANIFEST_UNKNOWN", True), ("404 Not Found", "NAME_UNKNOWN", True),
+            ("404 Not Found", "DENIED", False), ("403 Forbidden", "MANIFEST_UNKNOWN", False),
+            ("502 Bad Gateway", "UNKNOWN", False),
+        ]:
             with self.subTest(status=status, code=code):
-                error = HTTPError(Store.base, status, "", {}, io.BytesIO(
-                    json.dumps({"errors": [{"code": code}]}).encode()))
-                with patch("urllib.request.urlopen", side_effect=error):
+                stderr = (f"HEAD {url}: unexpected status code {status}\n"
+                          f"Error: GET {url}: {code}: synthetic failure\n")
+                with patch("subprocess.run", return_value=CompletedProcess([], 1, "", stderr)):
                     if missing:
-                        self.assertIsNone(client.get("manifests", "fixture", allow_missing=True))
+                        self.assertEqual("", client.lookup("fixture"))
                     else:
                         with self.assertRaises(ValueError):
-                            client.get("manifests", "fixture", allow_missing=True)
-        with patch("urllib.request.urlopen", side_effect=URLError("synthetic connection failure")):
-            with self.assertRaises(URLError):
-                client.get("manifests", "fixture", allow_missing=True)
+                            client.lookup("fixture")
+        with patch("subprocess.run", return_value=CompletedProcess([], 1, "", "connection timed out")):
+            with self.assertRaises(ValueError):
+                client.lookup("fixture")
+        with patch("subprocess.run", return_value=CompletedProcess([], 0, "sha256:" + "a" * 64, "")):
+            self.assertEqual("sha256:" + "a" * 64, client.lookup("fixture"))
+
+    def test_native_reads_use_exact_bytes(self):
+        client = registry.Registry(HOST, REPOSITORY)
+        raw = b'{"value":true}'
+        digest = registry.sha256(raw)
+        for endpoint, command in [("manifests", "manifest"), ("blobs", "blob")]:
+            with patch("subprocess.run", return_value=CompletedProcess([], 0, raw, b"")) as run:
+                self.assertEqual((digest, {"value": True}), client.get(endpoint, digest))
+                self.assertEqual([registry.CRANE, command, f"{HOST}/{REPOSITORY}@{digest}"], run.call_args.args[0])
+                with self.assertRaisesRegex(ValueError, "requested digest"):
+                    client.get(endpoint, "sha256:" + "a" * 64)
 
 
 class GitHubFixture:
     def __init__(self, data):
         self.data = data
 
-    def get(self, path, pages=False):
+    def get(self, path):
         return self.data[path]
 
-    def json(self, path, pages=False):
+    def json(self, path):
         return self.data[path]
 
 
@@ -161,6 +176,7 @@ class PublicationReceipt(unittest.TestCase):
             "PUBLISHER_SHA": WORKFLOW_SHA, "GITHUB_REPOSITORY": "aardex/fixture",
             "GITHUB_REPOSITORY_ID": "7", "DEFAULT_BRANCH": "main", "IMAGE_REF": ref,
             "GITHUB_RUN_ID": "9", "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_WORKFLOW_REF": "aardex/fixture/.github/workflows/image-stage.yml@refs/heads/main",
         }
         run = {
             "id": 8, "run_attempt": 1, "path": env["EXPECTED_WORKFLOW"], "head_sha": SHA,
@@ -188,15 +204,6 @@ class PublicationReceipt(unittest.TestCase):
         owner = {"id": 8, "head_sha": SHA, "repository_id": 7, "head_repository_id": 7}
         data = {
             "runs/8/attempts/1": run,
-            "runs/8/attempts/1/jobs?per_page=100": [{"jobs": [{
-                "id": 99, "run_id": 8, "run_attempt": 1, "head_sha": SHA, "conclusion": "success",
-                "steps": [{"name": step, "conclusion": "success"} for step in (receipt.UPLOAD, receipt.FINALIZE)],
-            }]}],
-            "jobs/99/logs": (
-                f"2026-12-01T10:00:00Z Uses: {receipt.PUBLISHER}@{WORKFLOW_SHA} ({WORKFLOW_SHA})\n"
-                "2026-12-01T10:00:00Z Complete job name: publish / publish\n"
-                f"2026-12-01T10:01:00Z EN45_RECEIPT_ARTIFACT 11 {artifact_digest}\n"
-            ).encode(),
             "artifacts/11": {"id": 11, "name": receipt.artifact_name("receipt", 1, REPOSITORY),
                              "expired": False, "digest": artifact_digest,
                              "workflow_run": owner, "size_in_bytes": len(archive)},
@@ -216,7 +223,7 @@ class PublicationReceipt(unittest.TestCase):
         data["runs/8/attempts/1"].update(status="completed", conclusion="failure")
         receipt.verify(GitHubFixture(data), {**env, "GITHUB_RUN_ID": "8", "GITHUB_RUN_ATTEMPT": "2"}, image)
 
-    def test_rejects_unqualified_spoofed_or_unavailable_receipts(self):
+    def test_rejects_unqualified_or_unavailable_receipts(self):
         env, image, data = self.fixture()
         for key, update, error in [
             ("runs/8/attempts/1", {"referenced_workflows": []}, "approved immutable"),
@@ -229,11 +236,18 @@ class PublicationReceipt(unittest.TestCase):
                 bad[key].update(update)
                 with self.assertRaisesRegex(ValueError, error):
                     receipt.verify(GitHubFixture(bad), env, image)
-        with self.assertRaisesRegex(ValueError, "valid receipt"):
+        with self.assertRaisesRegex(ValueError, "Invalid publication receipt"):
             receipt.verify(GitHubFixture(data), {**env, "RECEIPT_LOCATOR": ""}, image)
-        spoof = b"2026-12-01T10:00:00Z ##[group]Run fake step\n" + data["jobs/99/logs"]
-        data["jobs/99/logs"] = spoof
-        with self.assertRaisesRegex(ValueError, "No successful EN-45"):
+        data["artifacts/11"].update(name="unrelated-artifact")
+        with self.assertRaisesRegex(ValueError, "does not belong"):
+            receipt.verify(GitHubFixture(data), env, image)
+
+    def test_same_run_derives_the_workflow_path_from_github(self):
+        env, image, data = self.fixture()
+        env.update(GITHUB_RUN_ID="8", EXPECTED_WORKFLOW="")
+        receipt.verify(GitHubFixture(data), env, image)
+        env["GITHUB_WORKFLOW_REF"] = "aardex/fixture/.github/workflows/other.yml@refs/heads/main"
+        with self.assertRaisesRegex(ValueError, "expected protected-branch"):
             receipt.verify(GitHubFixture(data), env, image)
 
     def test_verifies_the_scan_policy_instead_of_trusting_a_boolean(self):

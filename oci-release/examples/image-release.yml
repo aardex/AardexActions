@@ -3,13 +3,6 @@
 name: Stage and promote the qualified image
 on:
   workflow_dispatch:
-    inputs:
-      image_ref:
-        description: Existing exact ACR root reference (leave empty to stage)
-        type: string
-      publication_receipt:
-        description: Run ID/attempt/artifact ID for the existing root
-        type: string
 
 permissions:
   contents: read
@@ -21,14 +14,12 @@ concurrency:
 
 jobs:
   publish:
-    if: inputs.image_ref == '' && inputs.publication_receipt == ''
     uses: aardex/AardexActions/.github/workflows/oci-publish.yml@REVIEWED_MERGED_SHA
     with:
       image-name: example-api
       dockerfile: docker/Dockerfile
       credential-environment: oci-build
       publication-policy: strict
-      nuget-secret: true
     secrets:
       OP_CONNECT_TOKEN: ${{ secrets.OP_CONNECT_TOKEN }}
       NUGET_PAT: ${{ secrets.PAT_TOKEN }}
@@ -37,16 +28,12 @@ jobs:
   # shared checks. It must qualify the exact root before these promotion calls.
   alpha:
     needs: publish
-    if: >-
-      !cancelled() && (needs.publish.result == 'success' ||
-      (needs.publish.result == 'skipped' && inputs.image_ref != '' && inputs.publication_receipt != ''))
     uses: aardex/AardexActions/.github/workflows/oci-promote-containerapp.yml@REVIEWED_MERGED_SHA
     with:
       environment: alpha
       promotion-policy: strict
-      image-ref: ${{ needs.publish.outputs.image-ref || inputs.image_ref }}
-      publication-receipt: ${{ needs.publish.outputs.publication-receipt || inputs.publication_receipt }}
-      publication-workflow: .github/workflows/image-release.yml
+      image-ref: ${{ needs.publish.outputs.image-ref }}
+      publication-receipt: ${{ needs.publish.outputs.publication-receipt }}
       expected-image-name: example-api
       container-apps: ca-example-api-${AZ_ENV}
       require-approval: true

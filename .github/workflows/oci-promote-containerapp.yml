@@ -49,7 +49,7 @@ on:
         type: string
         default: ''
       publication-workflow:
-        description: Reviewed caller workflow path that produced the strict receipt
+        description: Reviewed stage workflow path for promotion from a separate run
         type: string
         default: ''
       rollback-reason:
@@ -172,6 +172,7 @@ jobs:
             curl --fail --silent --show-error --retry 2 --max-time 30 \
               "https://raw.githubusercontent.com/aardex/AardexActions/$TOOLS_SHA/oci-release/$file" --output "$directory/$file"
           done
+          python3 "$directory/registry.py" install-crane
           printf 'path=%s\nsha=%s\n' "$directory" "$TOOLS_SHA" >> "$GITHUB_OUTPUT"
 
       - name: Load Azure automation credential

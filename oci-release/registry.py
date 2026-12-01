@@ -2,16 +2,17 @@
 
 import hashlib
 import json
+from pathlib import Path
+import platform
 import re
 import subprocess
 import sys
-import urllib.error
-import urllib.parse
-import urllib.request
+import tarfile
 
 DIGEST = r"sha256:[0-9a-f]{64}"
 COMMIT = r"[0-9a-f]{40}"
 REGISTRY = r"[a-z0-9]+\.azurecr\.io"
+TAG = r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}"
 REPOSITORY = r"[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*"
 MANIFESTS = {
     "application/vnd.oci.image.manifest.v1+json",
@@ -44,54 +45,69 @@ def azure(*args):
     ).stdout)
 
 
+# Crane's public release assets. Install once per job without changing Docker auth.
+CRANE_VERSION = "v0.22.1"
+CRANE_CHECKSUMS = {
+    ("Linux", "x86_64"): "0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0",
+    ("Linux", "arm64"): "898c0cff975f898a33e8c4580bdafb0e7c02c7faa33374e946762f97c4ab7110",
+    ("Darwin", "x86_64"): "6fedd06a648c11335f0e8b9547e4783002c30e9336047fec292942cd518bb799",
+    ("Darwin", "arm64"): "2231fc8df8806d20d680ff1225db44e095a55dd6ac1ae8eced4faf4b278b78fb",
+}
+CRANE = Path(__file__).with_name("crane")
+
+
+def install_crane():
+    system, arch = platform.system(), platform.machine().replace("aarch64", "arm64")
+    checksum = CRANE_CHECKSUMS.get((system, arch))
+    require(checksum, "No supported Crane binary for this runner.")
+    archive = CRANE.with_suffix(".tar.gz")
+    try:
+        url = f"https://github.com/google/go-containerregistry/releases/download/{CRANE_VERSION}"
+        release = f"go-containerregistry_{system}_{arch}.tar.gz"
+        subprocess.run(["curl", "-fsSL", "--retry", "2", "--max-time", "60",
+                        f"{url}/{release}", "-o", str(archive)], check=True)
+        require(sha256(archive.read_bytes()) == "sha256:" + checksum, "Crane release checksum mismatch.")
+        with tarfile.open(archive, "r:gz") as payload:
+            with payload.extractfile("crane") as binary:
+                CRANE.write_bytes(binary.read())
+        CRANE.chmod(0o700)
+    finally:
+        archive.unlink(missing_ok=True)
+
+
 class Registry:
     def __init__(self, host, repository):
-        require(re.fullmatch(REGISTRY, host) and re.fullmatch(REPOSITORY, repository),
-                "Invalid ACR repository.")
+        self.repository = f"{host}/{repository}"
         self.base = f"https://{host}/v2/{repository}"
-        refresh = json.loads(subprocess.run(
-            ["az", "acr", "login", "--name", host.split(".")[0], "--expose-token",
-             "--only-show-errors", "--output", "json"],
-            check=True, stdout=subprocess.PIPE,
-        ).stdout)["accessToken"]
-        form = urllib.parse.urlencode({
-            "grant_type": "refresh_token", "service": host,
-            "scope": f"repository:{repository}:pull", "refresh_token": refresh,
-        }).encode()
-        with urllib.request.urlopen(f"https://{host}/oauth2/token", data=form, timeout=30) as response:
-            self.token = json.load(response)["access_token"]
 
-    def get(self, kind, reference, allow_missing=False):
-        request = urllib.request.Request(f"{self.base}/{kind}/{reference}")
-        request.add_unredirected_header("Authorization", "Bearer " + self.token)
-        if kind == "manifests":
-            request.add_header("Accept", ", ".join(sorted(MANIFESTS | INDEXES)))
-        try:
-            with urllib.request.urlopen(request, timeout=45) as response:
-                maximum = 64 * 1024 * 1024
-                raw = response.read(maximum + 1)
-                require(len(raw) <= maximum, "OCI document exceeds inspection size limit.")
-                declared = response.headers.get("Docker-Content-Digest")
-        except urllib.error.HTTPError as error:
-            if allow_missing and error.code == 404:
-                try:
-                    codes = {entry["code"] for entry in json.loads(error.read(65536))["errors"]}
-                except (KeyError, TypeError, ValueError):
-                    codes = set()
-                if codes and codes <= {"MANIFEST_UNKNOWN", "NAME_UNKNOWN"}:
-                    return None
-            raise ValueError(f"ACR {kind} lookup failed with HTTP {error.code}.") from None
+    def lookup(self, tag):
+        result = subprocess.run([CRANE, "digest", f"{self.repository}:{tag}"],
+                                capture_output=True, text=True, timeout=60)
+        if result.returncode:
+            # Pinned Crane reports HEAD status, then the OCI error code from GET.
+            # Generic 404s, access denials and unexpected error formats all hold.
+            url = f"{self.base}/manifests/{tag}"
+            lines = result.stderr.splitlines()
+            missing_http = any(f"HEAD {url}: unexpected status code 404 Not Found" in line for line in lines)
+            missing_oci = any(line.startswith((f"Error: GET {url}: MANIFEST_UNKNOWN:",
+                                               f"Error: GET {url}: NAME_UNKNOWN:")) for line in lines)
+            require(missing_http and missing_oci, "Crane could not confirm the tag is absent. Check registry access.")
+            return ""
+        digest = result.stdout.strip()
+        require(re.fullmatch(DIGEST, digest), "Crane did not return a valid root digest.")
+        return digest
 
-        digest = sha256(raw)
-        require(not declared or declared == digest, "ACR digest header does not match the stored bytes.")
-        if reference.startswith("sha256:"):
-            require(reference == digest, "ACR bytes do not match the requested digest.")
-        return digest, json.loads(raw)
+    def get(self, kind, reference):
+        require(isinstance(reference, str) and re.fullmatch(DIGEST, reference), "Invalid OCI descriptor digest.")
+        command = {"manifests": "manifest", "blobs": "blob"}[kind]
+        result = subprocess.run([CRANE, command, f"{self.repository}@{reference}"],
+                                capture_output=True, timeout=60)
+        require(result.returncode == 0, f"Crane could not read OCI {kind} by digest.")
+        require(sha256(result.stdout) == reference, "OCI bytes do not match the requested digest.")
+        return reference, json.loads(result.stdout)
 
     def descriptor(self, kind, item):
-        digest = item.get("digest")
-        require(isinstance(digest, str) and re.fullmatch(DIGEST, digest), "Invalid OCI descriptor digest.")
-        return self.get(kind, digest)[1]
+        return self.get(kind, item.get("digest"))[1]
 
 
 def source_url(value):
@@ -228,23 +244,30 @@ def manifest_data(artifact, image_ref):
 
 
 def main(args):
+    if args == ["install-crane"]:
+        install_crane()
+        return
     command, host, repository, reference, *options = args
     require(re.fullmatch(REGISTRY, host) and re.fullmatch(REPOSITORY, repository),
             "Invalid ACR repository.")
     if command == "verify-lock":
         require(re.fullmatch(DIGEST, reference), "Invalid lock digest.")
-        properties = azure("show", "--name", host.split(".")[0], "--image", f"{repository}@{reference}")
+        if options:
+            tag, = options
+            require(re.fullmatch(TAG, tag), "Invalid tag for ACR lock readback.")
+            target = f"{repository}:{tag}"
+        else:
+            target = f"{repository}@{reference}"
+        properties = azure("show", "--name", host.split(".")[0], "--image", target)
         attributes = properties.get("changeableAttributes", {})
         require(properties.get("digest") == reference and attributes.get("readEnabled") is True
                 and attributes.get("writeEnabled") is False and attributes.get("deleteEnabled") is False,
-                "ACR did not confirm the readable, immutable root digest.")
+                "ACR did not confirm readable, immutable attributes for the expected root.")
         return
     registry = Registry(host, repository)
     if command == "lookup":
-        require(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}", reference), "Invalid OCI tag.")
-        record = registry.get("manifests", reference, allow_missing=True)
-        if record:
-            print(record[0])
+        require(re.fullmatch(TAG, reference), "Invalid OCI tag.")
+        print(registry.lookup(reference))
     elif command == "inspect":
         require(re.fullmatch(DIGEST, reference), "Invalid OCI root digest.")
         source, expected_sha, policy = options
@@ -262,6 +285,6 @@ if __name__ == "__main__":
         print(f"::error::{error}" if type(error) is ValueError else "::error::Invalid OCI response.",
               file=sys.stderr)
         sys.exit(1)
-    except (OSError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+    except (OSError, KeyError, TypeError, AttributeError, subprocess.SubprocessError, tarfile.TarError):
         print("::error::Could not obtain or inspect the ACR artifact.", file=sys.stderr)
         sys.exit(1)

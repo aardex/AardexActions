@@ -12,7 +12,7 @@ An attested index points to one runnable `linux/amd64` manifest and the native B
   group `aardex` is required. Set image name, Dockerfile, build context and an optional release version.
   Strict inputs use repository-relative paths and a tracked Dockerfile. Existing consumers using non-secret
   build arguments can keep their legacy policy during migration. Strict builds currently accept no build arguments.
-  Package auth uses the existing `nuget_pat` BuildKit secret during restore.
+  Supplying `NUGET_PAT` mounts it as `nuget_pat` during restore.
 - The publisher generates SPDX and unsigned SLSA v1 in minimal mode, scans the exact remote runtime digest
   with blocking Trivy HIGH/CRITICAL including unfixed findings, and verifies native ACR root and unique-tag
   protections. Use `trivy-ignore-file` for tracked, explicitly reviewed and expiring YAML exceptions. See the
@@ -21,35 +21,64 @@ An attested index points to one runnable `linux/amd64` manifest and the native B
   publisher for each ACR repository. A registry-authorized manifest miss permits building. A present tag is
   reused only after checks succeed. An auth or registry error or an incompatible existing artifact holds
   publication. Never rebuild a held digest or reassign its release tag.
-- Qualified outputs include `image-ref`, `digest` (root), `runtime-digest`, `publication-receipt`,
-  `source-sha`, and `manifest-data`. The receipt and SARIF stay in GitHub Actions for up to 30 days, subject
+- Pass `image-ref` and `publication-receipt` to promotion. The runtime digest stays in the evidence.
+  Source releases can use `manifest-data` and `source-sha`. The receipt and SARIF stay in GitHub Actions for up to 30 days, subject
   to repository retention. The summary records the receipt locator for another run. Lock failure, scanner
   failure or blocking findings withhold qualification. `immutable-lock-verified` is independent lock evidence.
-- Set `promotion-policy: strict`, `expected-image-name` and the checked-in
-  `publication-workflow` path. Pass `image-ref` and `publication-receipt` from the stage outputs or use
-  the exact values from a separate successful stage run. In both cases the promoter verifies the protected
-  caller, run and attempt, same pinned publisher revision, native job identity, artifact metadata,
-  runtime, attestations, scan policy and current root lock. Grant the caller `contents: read` and
-  `actions: read`. Complete outstanding promotions before changing the pinned revision. For an expired
-  receipt, an authorized rerun of the original stage reuses its root and issues a new receipt at the original pin.
-  A different workflow pin, missing evidence or a bare digest holds strict promotion.
+- Set `promotion-policy: strict` and `expected-image-name`. In the same run, use `needs: publish` and pass
+  the two outputs directly. For a separate run, pass the values from the stage summary and set the checked-in
+  `publication-workflow` to the reviewed stage file. The promoter verifies GitHub's run, exact revision of the
+  shared publisher, artifact identity, runtime, attestations, scan policy and current root lock. Grant
+  `contents: read` and `actions: read`. Keep the publisher and promoter pins aligned. An authorized rerun of an
+  expired stage can reuse the same root and produce a fresh receipt.
 - Configure required reviewers and use `require-approval: true` wherever approval is required.
   The promoter checks ACA registry access before an update and waits for a provisioned, healthy revision.
   It records the previous and new image and revision, runtime digest, receipt and approvers.
   `wait-for-replicas: false` permits scale-to-zero while retaining the health check.
 
-The [reference consumer](examples/image-release.yml) demonstrates the same-run and separate-stage handoffs.
-Insert product checks before promotion and pass the same root to each target. Keep configuration in the
+The [reference caller](examples/image-release.yml) shows the whole same-run handoff. Its publish call uses four
+settings. Promotion uses six settings before any explicit approval toggle. For a separate-stage call, add only
+the stage path. Wire local product checks into the promotion job's dependencies. Keep configuration in the
 workload environment. Terraform owns initial ACA, network and pull identities. Give the publisher only the
 registry write and metadata access needed to publish and lock. The promoter needs registry read and workload
 rollout permissions. The app identity needs registry pull access. Authentication changes follow INFRA-407.
 
+### Caller examples
+
+| Caller | Publish settings | Promotion settings |
+| --- | --- | --- |
+| MMA Backend | `publication-policy: strict`, `image-name: mma-backend-api`, `dockerfile: docker/Dockerfile.api`, `credential-environment: alpha`. Pass `NUGET_PAT` as a secret. | `promotion-policy: strict`, `environment: alpha`, `expected-image-name: mma-backend-api`, `container-apps: ca-mma-backend-api-${AZ_ENV}`, the staged `image-ref` and `publication-receipt`, and `publication-workflow: .github/workflows/image-stage-alpha.yml`. |
+| Platform | `publication-policy: strict`, `image-name: platform-api`, `dockerfile: docker/Platform.Dockerfile`, and the approved build environment. Retain the Foundation dependency. | Once the ACA target is approved, use `needs: [publish, qualify]` and the reference caller's six settings. Pass the publish job's outputs. The qualification job pulls and tests that same root. |
+| Acquisition | Use `publication-policy: strict` and `credential-environment: alpha`. Pair `acq-connectors` with `docker/hosts/connectors/Dockerfile` and `acq-processing` with `docker/hosts/processing/Dockerfile`. | After Terraform bootstrap and image ownership handoff, pass the six promotion settings with the matching repository and ACA. Add the stage path for a separate run. Enable the environment approval when required. |
+
+### How the shared checks work
+
+- **Registry.** Buildx builds and generates the evidence. The pinned Crane CLI reuses Docker login to resolve
+  the tag and read raw manifests and blobs. Buildx's formatted SBOM and provenance omit the original in-toto
+  subjects. The small validator checks the raw statements against the executable manifest and returns exact ACR
+  blob references. A new tag must give a native HEAD 404 and the matching GET missing-manifest or missing-name
+  code. Other errors hold publication. Azure CLI owns the lock update and readback.
+- **Receipt.** The GitHub archive contains the compact receipt. The promoter verifies the immutable archive
+  digest and binds its root, runtime, source and report IDs to the approved caller/run metadata and the
+  current ACR artifact. In the same run the caller passes the successful publish job's outputs. A separate
+  stage must be a successful run of the reviewed workflow on the protected default branch. The caller
+  workflow is trusted to upload only the shared publisher's receipt under its reserved artifact name.
+  An already-compromised trusted workflow can fabricate an artifact in its own run. Protected workflow
+  changes, reviewed pins, private runner access and environment approval are the existing controls for that risk.
+- **Scan.** Trivy supplies the SARIF target, digest and findings. Keep the report private and use it to inspect a
+  held publication. For optional exceptions, the existing runner yq parses the native YAML. One literal
+  tracked filename, scoped paths and an expiry prevent an unintended or indefinite override. Trivy applies
+  the suppression and expiry.
+
 ## Legacy callers and historical rollback
 
 Existing callers default to `legacy` with `vulnerability-gate: report`, HIGH/CRITICAL,
-`vulnerability-ignore-unfixed: true`, and best-effort locking. `block` withholds qualification
+exclusion of unfixed findings, and best-effort locking. `block` withholds qualification
 independently of `require-immutable-lock`. `off` skips the legacy scan.
-Legacy defaults are transitional and should be removed from a caller once it adopts strict publication.
+Transitional publish controls include `source-ref`, `platforms`, `build-args`, `runs-on`, `nuget-secret`,
+`vulnerability-gate` and `require-immutable-lock`. Strict publication selects its shared security policy once.
+`registry` and `expected-registry` default to the shared ACR. Use `AZ_RG` and `AZ_ENV` from the target environment.
+Only use `resource-group` or `wait-for-replicas` for a workload that needs an override.
 
 For a qualified shared-registry digest, use the same strict promotion path while its receipt remains available.
 For an approved historical shared-registry rollback, use `promotion-policy: historical-rollback`, the exact

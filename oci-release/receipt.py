@@ -7,15 +7,12 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import time
 import zipfile
 
 from registry import COMMIT, DIGEST, manifest_data, require, sha256
 
 SCHEMA = "aardex.oci-publication/v1"
 PUBLISHER = "aardex/AardexActions/.github/workflows/oci-publish.yml"
-UPLOAD = "Retain the qualified publication receipt"
-FINALIZE = "Finalize qualified publication"
 LOCATOR = r"([1-9][0-9]{0,19})/([1-9][0-9]{0,9})/([1-9][0-9]{0,19})"
 WORKFLOW = r"\.github/workflows/[a-zA-Z0-9_.-]+\.ya?ml"
 
@@ -71,17 +68,15 @@ class GitHub:
     def __init__(self, repository):
         self.base = f"repos/{repository}/actions"
 
-    def get(self, path, pages=False):
+    def get(self, path):
         command = ["gh", "api", f"{self.base}/{path}"]
-        if path.endswith(("/logs", "/zip")):
-            # Raw bytes are captured for validation and never printed to the runner.
+        if path.endswith("/zip"):
+            # Capture the binary response without printing it to the runner.
             command.append("--allow-escape-sequences")
-        if pages:
-            command.extend(["--paginate", "--slurp"])
         return subprocess.run(command, capture_output=True, check=True, timeout=30).stdout
 
-    def json(self, path, pages=False):
-        return json.loads(self.get(path, pages))
+    def json(self, path):
+        return json.loads(self.get(path))
 
 
 def check_artifact(meta, artifact_id, name, run_id, repository_id, head_sha):
@@ -93,56 +88,14 @@ def check_artifact(meta, artifact_id, name, run_id, repository_id, head_sha):
             "The GitHub artifact does not belong to this publication.")
 
 
-def verify_upload(api, attempt_path, run_id, attempt, artifact_id, artifact_digest, head_sha, publisher_sha):
-    jobs = [job for page in api.json(attempt_path + "/jobs?per_page=100", pages=True)
-            for job in page["jobs"]]
-    eligible = []
-    for job in jobs:
-        steps = {step["name"]: step["conclusion"] for step in (job.get("steps") or [])}
-        if (job.get("run_id") == run_id and job.get("run_attempt") == attempt
-                and job.get("head_sha") == head_sha and job.get("conclusion") == "success"
-                and steps.get(UPLOAD) == steps.get(FINALIZE) == "success"):
-            eligible.append(job["id"])
-    marker = f"EN45_RECEIPT_ARTIFACT {artifact_id} {artifact_digest}".encode()
-    for job_id in eligible:
-        for retry in range(3):
-            try:
-                logs = api.get(f"jobs/{job_id}/logs")
-                break
-            except subprocess.CalledProcessError:
-                if retry == 2:
-                    raise
-                time.sleep(2)
-        # The runner writes its native reusable-workflow identity before any step
-        # can log. A different job in the caller run can upload its own artifact.
-        lines = [match[1] for line in logs.splitlines()
-                 if (match := re.match(rb"^\d{4}-\d\d-\d\dT[^ ]+ (.*)$", line))]
-        setup = []
-        for line in lines:
-            if line.startswith((b"Complete job name: ", b"##[group]Run ")):
-                break
-            setup.append(line)
-        else:
-            continue
-        if not line.startswith(b"Complete job name: "):
-            continue
-        callee = next((line for line in setup if line.startswith(b"Uses: ")), b"")
-        expected = f"Uses: {PUBLISHER}@{publisher_sha}".encode()
-        if callee not in {expected, expected + f" ({publisher_sha})".encode()}:
-            continue
-        markers = [line for line in lines if line.startswith(b"EN45_RECEIPT_ARTIFACT ")]
-        if markers == [marker]:
-            return
-    raise ValueError("No successful EN-45 publisher job bound this receipt artifact.")
-
-
 def verify(api, env, image):
     parsed = re.fullmatch(LOCATOR, env["RECEIPT_LOCATOR"])
-    workflow = env["EXPECTED_WORKFLOW"]
-    require(parsed and re.fullmatch(WORKFLOW, workflow)
-            and re.fullmatch(COMMIT, env["PUBLISHER_SHA"]),
-            "Strict promotion requires a valid receipt and reviewed publication workflow.")
+    require(parsed and re.fullmatch(COMMIT, env["PUBLISHER_SHA"]), "Invalid publication receipt locator or pin.")
     run_id, attempt, artifact_id = map(int, parsed.groups())
+    same_run = run_id == int(env["GITHUB_RUN_ID"])
+    current_workflow = env["GITHUB_WORKFLOW_REF"].split("@", 1)[0].split("/", 2)[2]
+    workflow = current_workflow if same_run else env["EXPECTED_WORKFLOW"]
+    require(re.fullmatch(WORKFLOW, workflow), "Set the reviewed stage workflow path for separate-stage promotion.")
     repository = env["GITHUB_REPOSITORY"]
     repository_id = int(env["GITHUB_REPOSITORY_ID"])
     head_sha = image["revision"]
@@ -155,7 +108,7 @@ def verify(api, env, image):
             and run.get("repository", {}).get("id") == repository_id
             and run.get("head_repository", {}).get("id") == repository_id,
             "Receipt run is not the expected protected-branch publication.")
-    if run_id == int(env["GITHUB_RUN_ID"]):
+    if same_run:
         require(attempt <= int(env["GITHUB_RUN_ATTEMPT"]), "Receipt refers to a future run attempt.")
     else:
         require(run.get("status") == "completed" and run.get("conclusion") == "success",
@@ -170,7 +123,6 @@ def verify(api, env, image):
     meta = api.json(f"artifacts/{artifact_id}")
     check_artifact(meta, artifact_id, artifact_name("receipt", attempt, image_repository),
                    run_id, repository_id, head_sha)
-    verify_upload(api, attempt_path, run_id, attempt, artifact_id, meta["digest"], head_sha, env["PUBLISHER_SHA"])
     require(0 < meta.get("size_in_bytes", 0) <= 64 * 1024, "Publication receipt archive is too large.")
     archive = api.get(f"artifacts/{artifact_id}/zip")
     require(len(archive) == meta["size_in_bytes"] and sha256(archive) == meta["digest"],
@@ -205,7 +157,6 @@ def write_outputs(image_ref, raw, locator):
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         print("image-ref=" + image_ref, file=output)
         print("digest=" + image["digest"], file=output)
-        print("runtime-digest=" + image["runtime_digest"], file=output)
         print("publication-receipt=" + locator, file=output)
         print("manifest-data=" + json.dumps(manifest_data(image, image_ref), separators=(",", ":")), file=output)
 

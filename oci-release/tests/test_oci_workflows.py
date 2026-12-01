@@ -269,7 +269,7 @@ sys.exit(97)
         self.output.write_text('')
         result = self.run_step(self.WF, 'Protect the published digest from deletion and overwrite',
                                REGISTRY=REGISTRY, IMAGE='mma-backend-api', DIGEST=DIGEST,
-                               REQUIRE_IMMUTABLE_LOCK=required, POLICY=policy, TAG='fixture', FAKE_CALLS=str(calls),
+                               REQUIRE_IMMUTABLE_LOCK=required, TOOLS=TOOLS, POLICY=policy, TAG='fixture', FAKE_CALLS=str(calls),
                                FAKE_RESPONSE=response, FAKE_UPDATE_STATUS=str(update_status),
                                FAKE_SHOW_STATUS=str(show_status))
         return result, [json.loads(line) for line in calls.read_text().splitlines()]
@@ -321,7 +321,7 @@ sys.exit(97)
         job = document['jobs']['publish']
         lock_step = next(candidate for candidate in job['steps'] if candidate.get('id') == 'lock')
         self.assertIn("!inputs.require-immutable-lock", lock_step['continue-on-error'])
-        for output in ('image-ref', 'digest', 'runtime-digest', 'manifest-data', 'publication-receipt'):
+        for output in ('image-ref', 'digest', 'manifest-data', 'publication-receipt'):
             self.assertIn("steps.qualified.outputs", job['outputs'][output])
 
     def test_strict_policy_verifies_only_native_root_and_retry_tag(self):

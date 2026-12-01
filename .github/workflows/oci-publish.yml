@@ -42,7 +42,7 @@ on:
         type: string
         default: ''
       nuget-secret:
-        description: Mount secrets.NUGET_PAT as the BuildKit secret id nuget_pat
+        description: Legacy opt-in for the nuget_pat secret mount. Strict publication mounts an explicitly supplied NUGET_PAT.
         required: false
         type: boolean
         default: false
@@ -59,18 +59,6 @@ on:
         description: Reviewed and expiring Trivy YAML exceptions, relative to the source checkout
         type: string
         default: ''
-      trivy-config-file:
-        description: Explicit Trivy config for legacy image scans
-        type: string
-        default: ''
-      vulnerability-severity:
-        description: Comma-separated severities for legacy image scans
-        type: string
-        default: HIGH,CRITICAL
-      vulnerability-ignore-unfixed:
-        description: Ignore unfixed findings for legacy image scans
-        type: boolean
-        default: true
       vulnerability-gate:
         description: "report: scan and summarize; block: fail on selected vulnerabilities; off: no scan"
         required: false
@@ -96,15 +84,12 @@ on:
         description: 1Password service account token resolving the existing Azure automation credential
         required: true
       NUGET_PAT:
-        description: Read-only package token, only when nuget-secret is true
+        description: Read-only package token. Strict publication mounts it when supplied.
         required: false
     outputs:
       immutable-lock-verified:
         description: Whether the exact digest passed the opt-in ACR lock readback
         value: ${{ jobs.publish.outputs.immutable-lock-verified }}
-      runtime-digest:
-        description: Exact linux/amd64 runtime manifest digest
-        value: ${{ jobs.publish.outputs.runtime-digest }}
       publication-receipt:
         description: Strict receipt locator as run ID, attempt and artifact ID separated by slashes
         value: ${{ jobs.publish.outputs.publication-receipt }}
@@ -138,7 +123,6 @@ jobs:
     outputs:
       image-ref: ${{ steps.qualified.outputs.image-ref }}
       digest: ${{ steps.qualified.outputs.digest }}
-      runtime-digest: ${{ steps.qualified.outputs.runtime-digest }}
       publication-receipt: ${{ steps.qualified.outputs.publication-receipt }}
       tag: ${{ steps.plan.outputs.tag }}
       source-sha: ${{ steps.plan.outputs.sha }}
@@ -155,7 +139,6 @@ jobs:
           BUILD_ARGS: ${{ inputs.build-args }}
           POLICY: ${{ inputs.publication-policy }}
           PLATFORMS: ${{ inputs.platforms }}
-          TRIVY_CONFIG: ${{ inputs.trivy-config-file }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           PROTECTED_REF: ${{ github.ref_protected }}
         run: |
@@ -167,8 +150,8 @@ jobs:
           [[ "$GATE" =~ ^(report|block|off)$ ]] || { echo 'vulnerability-gate must be report, block or off.' >&2; exit 1; }
           [[ "$POLICY" =~ ^(legacy|strict)$ ]] || { echo 'publication-policy must be legacy or strict.' >&2; exit 1; }
           if [[ "$POLICY" == strict ]]; then
-            [[ "$PLATFORMS" == linux/amd64 && -z "$TRIVY_CONFIG" && -z "$BUILD_ARGS" ]] || {
-              echo 'Strict publication requires linux/amd64, the shared Trivy config and no build arguments.' >&2; exit 1;
+            [[ "$PLATFORMS" == linux/amd64 && -z "$BUILD_ARGS" ]] || {
+              echo 'Strict publication requires linux/amd64 and no build arguments.' >&2; exit 1;
             }
             [[ -n "$DEFAULT_BRANCH" && "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" &&
                "$PROTECTED_REF" == true && "$GITHUB_EVENT_NAME" =~ ^(push|workflow_dispatch)$ &&
@@ -256,6 +239,7 @@ jobs:
             curl --fail --silent --show-error --retry 2 --max-time 30 \
               "https://raw.githubusercontent.com/aardex/AardexActions/$TOOLS_SHA/oci-release/$file" --output "$directory/$file"
           done
+          python3 "$directory/registry.py" install-crane
           printf 'path=%s\nsha=%s\n' "$directory" "$TOOLS_SHA" >> "$GITHUB_OUTPUT"
 
       - name: Load Azure automation credential
@@ -303,7 +287,7 @@ jobs:
         if: steps.existing.outputs.digest == ''
         uses: docker/build-push-action@ee4ca427a2f43b6a16632044ca514c076267da23 # v6.19.0
         env:
-          NUGET_PAT_SECRET: ${{ inputs.nuget-secret && secrets.NUGET_PAT || '' }}
+          NUGET_PAT_SECRET: ${{ (inputs.nuget-secret || inputs.publication-policy == 'strict') && secrets.NUGET_PAT || '' }}
           BUILDX_GIT_INFO: 'true'
           BUILDX_GIT_CHECK_DIRTY: 'true'
           DOCKER_BUILD_SUMMARY: 'false'
@@ -322,7 +306,7 @@ jobs:
             org.opencontainers.image.version=${{ inputs.version || steps.plan.outputs.tag }}
             org.opencontainers.image.created=${{ steps.plan.outputs.created }}
           build-args: ${{ inputs.build-args }}
-          secret-envs: ${{ inputs.nuget-secret && 'nuget_pat=NUGET_PAT_SECRET' || '' }}
+          secret-envs: ${{ (inputs.nuget-secret || (inputs.publication-policy == 'strict' && secrets.NUGET_PAT != '')) && 'nuget_pat=NUGET_PAT_SECRET' || '' }}
 
       - name: Resolve content-addressed reference
         id: result
@@ -345,7 +329,6 @@ jobs:
           {
             echo "image-ref=$REGISTRY/$IMAGE@$DIGEST"
             echo "runtime-ref=$REGISTRY/$IMAGE@$runtime"
-            echo "runtime-digest=$runtime"
             echo "digest=$DIGEST"
             echo "inspection=$artifact"
           } >> "$GITHUB_OUTPUT"
@@ -360,6 +343,7 @@ jobs:
           REQUIRE_IMMUTABLE_LOCK: ${{ inputs.publication-policy == 'strict' || inputs.require-immutable-lock }}
           POLICY: ${{ inputs.publication-policy }}
           TAG: ${{ steps.plan.outputs.tag }}
+          TOOLS: ${{ steps.tools.outputs.path }}
         run: |
           set -euo pipefail
           registry="${REGISTRY%%.*}"
@@ -367,25 +351,11 @@ jobs:
           az acr repository update --name "$registry" --image "$manifest" \
             --delete-enabled false --write-enabled false --only-show-errors --output none
           if [[ "$REQUIRE_IMMUTABLE_LOCK" == 'true' ]]; then
-            if ! az acr repository show --name "$registry" --image "$manifest" --only-show-errors --output json |
-              jq -es --arg digest "$DIGEST" 'length == 1 and (.[0] | .digest == $digest and
-                .changeableAttributes.readEnabled == true and
-                .changeableAttributes.writeEnabled == false and
-                .changeableAttributes.deleteEnabled == false)' >/dev/null 2>&1; then
-              echo 'ACR did not confirm a readable, write-protected and delete-protected manifest for this digest.' >&2
-              exit 1
-            fi
+            python3 "$TOOLS/registry.py" verify-lock "$REGISTRY" "$IMAGE" "$DIGEST" || exit 1
             if [[ "$POLICY" == strict ]]; then
-              if ! az acr repository update --name "$registry" --image "$IMAGE:$TAG" \
-                --delete-enabled false --write-enabled false --only-show-errors --output none ||
-                 ! az acr repository show --name "$registry" --image "$IMAGE:$TAG" --only-show-errors --output json |
-                   jq -es --arg digest "$DIGEST" 'length == 1 and (.[0] | .digest == $digest and
-                     .changeableAttributes.readEnabled == true and
-                     .changeableAttributes.writeEnabled == false and
-                     .changeableAttributes.deleteEnabled == false)' >/dev/null; then
-                echo 'ACR did not confirm the protected tag still identifies this digest.' >&2
-                exit 1
-              fi
+              az acr repository update --name "$registry" --image "$IMAGE:$TAG" \
+                --delete-enabled false --write-enabled false --only-show-errors --output none || exit 1
+              python3 "$TOOLS/registry.py" verify-lock "$REGISTRY" "$IMAGE" "$DIGEST" "$TAG" || exit 1
             fi
             echo 'verified=true' >> "$GITHUB_OUTPUT"
           fi
@@ -393,13 +363,12 @@ jobs:
       - name: Scan the published runtime digest
         id: scan
         if: inputs.publication-policy == 'strict' || inputs.vulnerability-gate != 'off'
-        uses: aardex/AardexActions/trivy-scan@ff818ae81811e9013df7f9001762720011b9e740
+        uses: aardex/AardexActions/trivy-scan@75a5defbff2681bdb3fc717637c2526c5c4b6aa2
         with:
           scan-type: image
           image-ref: ${{ steps.result.outputs.runtime-ref }}
-          severity: ${{ inputs.publication-policy == 'strict' && 'HIGH,CRITICAL' || inputs.vulnerability-severity }}
-          ignore-unfixed: ${{ (inputs.publication-policy != 'strict' && inputs.vulnerability-ignore-unfixed) && 'true' || 'false' }}
-          config-file: ${{ inputs.trivy-config-file }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: ${{ inputs.publication-policy == 'legacy' && 'true' || 'false' }}
           ignore-file: ${{ inputs.trivy-ignore-file }}
           exit-code: ${{ (inputs.publication-policy == 'strict' || inputs.vulnerability-gate == 'block') && '1' || '0' }}
           artifact-name: ${{ steps.plan.outputs.scan-name }}
@@ -441,7 +410,6 @@ jobs:
           GATE: ${{ inputs.vulnerability-gate }}
           SCAN_RESULT: ${{ steps.scan.outputs.image-result }}
           ARTIFACT_ID: ${{ steps.receipt.outputs.artifact-id }}
-          ARTIFACT_DIGEST: ${{ steps.receipt.outputs.artifact-digest }}
         run: |
           set -euo pipefail
           if [[ "$POLICY" == strict || "$LOCK_REQUIRED" == true ]]; then
@@ -452,14 +420,11 @@ jobs:
           fi
           locator=''
           if [[ "$POLICY" == strict ]]; then
-            [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "${ARTIFACT_DIGEST#sha256:}" =~ ^[0-9a-f]{64}$ ]] ||
+            [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]] ||
               { echo 'Qualified publication receipt was not retained.' >&2; exit 1; }
             locator="$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/$ARTIFACT_ID"
           fi
           python3 "$TOOLS/receipt.py" outputs "$IMAGE_REF" "$INSPECTION" "$locator"
-          if [[ "$POLICY" == strict ]]; then
-            printf 'EN45_RECEIPT_ARTIFACT %s sha256:%s\n' "$ARTIFACT_ID" "${ARTIFACT_DIGEST#sha256:}"
-          fi
 
       - name: Summarize
         if: always() && steps.result.outputs.image-ref != ''
