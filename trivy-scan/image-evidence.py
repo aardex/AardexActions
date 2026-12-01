@@ -26,11 +26,14 @@ def validate_ignore(value):
 
     data = json.loads(subprocess.run(["yq", "-o=json", ".", value],
                                     capture_output=True, check=True, timeout=15).stdout)
-    if set(data) - {"vulnerabilities", "misconfigurations", "secrets"} or any(
+    if not isinstance(data, dict) or set(data) - {"vulnerabilities", "misconfigurations", "secrets"} or any(
         data.get(section, []) != [] for section in ("misconfigurations", "secrets")
     ):
         raise ValueError("Image exceptions must be in the Trivy vulnerabilities list.")
-    for item in data.get("vulnerabilities", []):
+    entries = data.get("vulnerabilities", [])
+    if not isinstance(entries, list):
+        raise ValueError("Trivy vulnerabilities must be a YAML list.")
+    for item in entries:
         if (set(item) != {"id", "paths", "statement", "expired_at"}
                 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", item["id"])
                 or not isinstance(item["paths"], list) or not item["paths"]

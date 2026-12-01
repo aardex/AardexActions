@@ -89,6 +89,12 @@ class ImageEvidence(unittest.TestCase):
         (self.directory / "ignore.yaml").write_text("vulnerabilities: [{id: CVE-2026-1234}]")
         self.assertNotEqual(0, self.config(CONFIG="config.yaml", IGNORE="ignore.yaml").returncode)
 
+    def test_exception_document_requires_a_list(self):
+        for value in ["{}", "''", "null"]:
+            with self.subTest(value=value):
+                (self.directory / "ignore.yaml").write_text(f"vulnerabilities: {value}\n")
+                self.assertNotEqual(0, self.config(IGNORE="ignore.yaml").returncode)
+
     def test_exception_path_cannot_select_a_different_file_in_the_upstream_action(self):
         for name in ['ignore.yaml', ',ignore.yaml', ' ignore.yaml', 'ignore*.yaml']:
             (self.directory / name).write_text('vulnerabilities: []\n')

@@ -40,8 +40,9 @@ Image mode accepts the same explicit config and ignore inputs. Use Docker login 
 registry authentication and action inputs for policy. Pre-existing `TRIVY_*`
 environment variables are rejected. For exceptions, use the existing Trivy YAML
 format with a specific vulnerability ID, literal paths, a reviewed rationale and
-`expired_at`. Use a source-relative YAML filename without whitespace, commas or glob characters. The existing runner yq v4 parses an explicit exception file. Trivy applies the scope and expiry. EN-45 strict policy permits the explicit
-ignore file and uses the generated empty config.
+`expired_at`. Use a source-relative YAML filename without whitespace, commas or glob characters.
+The runner's yq v4 reads the explicit exception file. Trivy applies the scope and expiry.
+EN-45 strict policy permits the explicit ignore file and uses the generated empty config.
 
 `image-result` is `passed`, `findings` or `error`. Both findings and clean scans
 retain SARIF. `exit-code: '0'` reports findings and `'1'` blocks them. Scanner
