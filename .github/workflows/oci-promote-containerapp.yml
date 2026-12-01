@@ -164,6 +164,7 @@ jobs:
         env:
           # The pinned actionlint predates GitHub.com's reusable-workflow job identity fields.
           TOOLS_SHA: ${{ fromJSON(toJSON(job)).workflow_sha }}
+          POLICY: ${{ inputs.promotion-policy }}
         run: |
           set -euo pipefail
           [[ "$TOOLS_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo 'Reusable workflow SHA is unavailable.' >&2; exit 1; }
@@ -172,7 +173,9 @@ jobs:
             curl --fail --silent --show-error --retry 2 --max-time 30 \
               "https://raw.githubusercontent.com/aardex/AardexActions/$TOOLS_SHA/oci-release/$file" --output "$directory/$file"
           done
-          python3 "$directory/registry.py" install-crane
+          if [[ "$POLICY" != strict ]]; then
+            python3 "$directory/registry.py" install-crane
+          fi
           printf 'path=%s\nsha=%s\n' "$directory" "$TOOLS_SHA" >> "$GITHUB_OUTPUT"
 
       - name: Load Azure automation credential
@@ -183,10 +186,11 @@ jobs:
           OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_CONNECT_TOKEN }}
           AZ_CRED: op://${{ vars.OP_ADMIN_VAULT_NAME }}/${{ vars.AZ_APPR }}/notes
 
-      - name: Sign in to Azure and the registry
+      - name: Sign in to Azure and the registry if needed
         env:
           REGISTRY: ${{ steps.ref.outputs.registry }}
           SUBSCRIPTION: ${{ vars.AZ_SUBSCRIPTION_ID }}
+          POLICY: ${{ inputs.promotion-policy }}
         run: |
           set -euo pipefail
           client_id="$(jq -r .clientId <<<"$AZ_CRED")"
@@ -195,10 +199,12 @@ jobs:
           echo "::add-mask::$client_secret"
           az login --service-principal --username "$client_id" --password "$client_secret" --tenant "$tenant_id" --output none --only-show-errors
           [[ -z "$SUBSCRIPTION" ]] || az account set --subscription "$SUBSCRIPTION"
-          az acr login --name "${REGISTRY%%.*}" --only-show-errors
+          if [[ "$POLICY" != strict ]]; then
+            az acr login --name "${REGISTRY%%.*}" --only-show-errors
+          fi
           az config set extension.use_dynamic_install=yes_without_prompt --only-show-errors > /dev/null
 
-      - name: Verify the published digest and its source
+      - name: Verify publication and source
         id: verify
         env:
           TOOLS: ${{ steps.tools.outputs.path }}
@@ -208,39 +214,29 @@ jobs:
           POLICY: ${{ inputs.promotion-policy }}
           EXPECTED_SHA: ${{ inputs.expected-source-sha }}
           EXPECTED_SOURCE: ${{ github.server_url }}/${{ github.repository }}
-        run: |
-          set -euo pipefail
-          artifact="$(python3 "$TOOLS/registry.py" inspect "$REGISTRY" "$IMAGE" "$DIGEST" "$EXPECTED_SOURCE" "$POLICY")"
-          {
-            echo "revision=$(jq -er .revision <<<"$artifact")"
-            echo "source=$(jq -er .source <<<"$artifact")"
-            echo "runtime-digest=$(jq -er .runtime_digest <<<"$artifact")"
-            echo "inspection=$artifact"
-          } >> "$GITHUB_OUTPUT"
-          if [[ "$POLICY" == strict ]]; then
-            python3 "$TOOLS/registry.py" verify-lock "$REGISTRY" "$IMAGE" "$DIGEST"
-          fi
-
-      - name: Verify trusted publication receipt
-        id: receipt
-        if: inputs.promotion-policy == 'strict'
-        env:
           GH_TOKEN: ${{ github.token }}
-          TOOLS: ${{ steps.tools.outputs.path }}
-          INSPECTION: ${{ steps.verify.outputs.inspection }}
           IMAGE_REF: ${{ inputs.image-ref }}
           RECEIPT_LOCATOR: ${{ inputs.publication-receipt }}
           EXPECTED_WORKFLOW: ${{ inputs.publication-workflow }}
           PUBLISHER_SHA: ${{ steps.tools.outputs.sha }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-        run: python3 "$TOOLS/receipt.py" verify
+        run: |
+          set -euo pipefail
+          if [[ "$POLICY" == strict ]]; then
+            artifact="$(python3 "$TOOLS/receipt.py" verify)"
+            python3 "$TOOLS/registry.py" verify-lock "$REGISTRY" "$IMAGE" "$DIGEST"
+          else
+            artifact="$(python3 "$TOOLS/registry.py" inspect "$REGISTRY" "$IMAGE" "$DIGEST" "$EXPECTED_SOURCE" "$EXPECTED_SHA" "$POLICY")"
+          fi
+          {
+            echo "revision=$(jq -er .revision <<<"$artifact")"
+            echo "source=$(jq -er .source <<<"$artifact")"
+            echo "runtime-digest=$(jq -er .runtime_digest <<<"$artifact")"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Roll out the digest and wait for health
         id: rollout
-        if: success() && (inputs.promotion-policy != 'strict' || steps.receipt.outcome == 'success')
         env:
-          POLICY: ${{ inputs.promotion-policy }}
-          RECEIPT_OUTCOME: ${{ steps.receipt.outcome }}
           IMAGE_REF: ${{ inputs.image-ref }}
           REGISTRY: ${{ steps.ref.outputs.registry }}
           APPS: ${{ inputs.container-apps }}
@@ -249,10 +245,6 @@ jobs:
           WAIT_FOR_REPLICAS: ${{ inputs.wait-for-replicas }}
         run: |
           set -euo pipefail
-          if [[ "$POLICY" == strict && "$RECEIPT_OUTCOME" != success ]]; then
-            echo 'Strict promotion has no verified publication receipt.' >&2
-            exit 1
-          fi
           [[ -n "$RESOURCE_GROUP" ]] || { echo 'No resource group (input or AZ_RG).' >&2; exit 1; }
           results='[]'
           apps=()

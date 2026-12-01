@@ -88,7 +88,7 @@ def check_artifact(meta, artifact_id, name, run_id, repository_id, head_sha):
             "The GitHub artifact does not belong to this publication.")
 
 
-def verify(api, env, image):
+def verify(api, env):
     parsed = re.fullmatch(LOCATOR, env["RECEIPT_LOCATOR"])
     require(parsed and re.fullmatch(COMMIT, env["PUBLISHER_SHA"]), "Invalid publication receipt locator or pin.")
     run_id, attempt, artifact_id = map(int, parsed.groups())
@@ -98,11 +98,12 @@ def verify(api, env, image):
     require(re.fullmatch(WORKFLOW, workflow), "Set the reviewed stage workflow path for separate-stage promotion.")
     repository = env["GITHUB_REPOSITORY"]
     repository_id = int(env["GITHUB_REPOSITORY_ID"])
-    head_sha = image["revision"]
     attempt_path = f"runs/{run_id}/attempts/{attempt}"
     run = api.json(attempt_path)
+    head_sha = run.get("head_sha", "")
     require(run.get("id") == run_id and run.get("run_attempt") == attempt
-            and run.get("path") == workflow and run.get("head_sha") == head_sha
+            and run.get("path") == workflow and re.fullmatch(COMMIT, head_sha)
+            and (not env["EXPECTED_SHA"] or head_sha == env["EXPECTED_SHA"])
             and run.get("head_branch") == env["DEFAULT_BRANCH"]
             and run.get("event") in {"push", "workflow_dispatch"}
             and run.get("repository", {}).get("id") == repository_id
@@ -133,9 +134,12 @@ def verify(api, env, image):
                 and 0 < entries[0].file_size <= 16 * 1024,
                 "Invalid publication receipt contents.")
         receipt = json.loads(zipped.read(entries[0]))
+    image = receipt["image"]
     require(receipt.get("schema") == SCHEMA and receipt.get("image_ref") == image_ref
-            and receipt.get("image") == image and receipt.get("lock_verified") is True,
-            "Publication receipt does not match the inspected artifact.")
+            and receipt.get("lock_verified") is True and image.get("digest") == image_ref.rsplit("@", 1)[1]
+            and image.get("source") == env["EXPECTED_SOURCE"] and image.get("revision") == head_sha
+            and re.fullmatch(DIGEST, image.get("runtime_digest", "")),
+            "Publication receipt does not match the requested root and source.")
     require(receipt.get("producer") == {
         "repository": repository, "workflow": workflow, "workflow_sha": env["PUBLISHER_SHA"],
         "run_id": run_id, "attempt": attempt, "head_sha": head_sha,
@@ -150,6 +154,7 @@ def verify(api, env, image):
     check_artifact(report_meta, report_id, artifact_name("scan", attempt, image_repository),
                    run_id, repository_id, head_sha)
     require(report_meta["digest"] == report["digest"], "Retained SARIF artifact has changed.")
+    return image
 
 
 def write_outputs(image_ref, raw, locator):
@@ -165,7 +170,7 @@ def main():
     if sys.argv[1:] == ["create"]:
         create()
     elif sys.argv[1:] == ["verify"]:
-        verify(GitHub(os.environ["GITHUB_REPOSITORY"]), os.environ, json.loads(os.environ["INSPECTION"]))
+        print(json.dumps(verify(GitHub(os.environ["GITHUB_REPOSITORY"]), os.environ), separators=(",", ":")))
     elif sys.argv[1:2] == ["outputs"]:
         write_outputs(*sys.argv[2:])
     else:

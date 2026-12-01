@@ -93,6 +93,10 @@ class OCIInspection(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "attestations are missing"):
             registry.inspect(store, root, SOURCE, SHA, strict=True)
 
+    def test_existing_single_arm64_manifest_remains_compatible(self):
+        store, root, runtime = artifact(attested=False, runtime_platform="arm64")
+        self.assertEqual(runtime, registry.inspect(store, root, SOURCE, SHA)["runtime_digest"])
+
     def test_index_preserves_root_and_binds_both_attestations(self):
         store, root, runtime = artifact()
         image = registry.inspect(store, root, SOURCE, SHA, strict=True)
@@ -175,6 +179,7 @@ class PublicationReceipt(unittest.TestCase):
             "RECEIPT_LOCATOR": "8/1/11", "EXPECTED_WORKFLOW": ".github/workflows/image-stage.yml",
             "PUBLISHER_SHA": WORKFLOW_SHA, "GITHUB_REPOSITORY": "aardex/fixture",
             "GITHUB_REPOSITORY_ID": "7", "DEFAULT_BRANCH": "main", "IMAGE_REF": ref,
+            "EXPECTED_SHA": "", "EXPECTED_SOURCE": SOURCE,
             "GITHUB_RUN_ID": "9", "GITHUB_RUN_ATTEMPT": "1",
             "GITHUB_WORKFLOW_REF": "aardex/fixture/.github/workflows/image-stage.yml@refs/heads/main",
         }
@@ -215,16 +220,27 @@ class PublicationReceipt(unittest.TestCase):
 
     def test_separate_stage_and_same_run_use_the_same_receipt(self):
         env, image, data = self.fixture()
-        receipt.verify(GitHubFixture(data), env, image)
+        self.assertEqual(image, receipt.verify(GitHubFixture(data), env))
         data["runs/8/attempts/1"].update(status="in_progress", conclusion=None)
         with self.assertRaisesRegex(ValueError, "did not succeed"):
-            receipt.verify(GitHubFixture(data), env, image)
-        receipt.verify(GitHubFixture(data), {**env, "GITHUB_RUN_ID": "8"}, image)
+            receipt.verify(GitHubFixture(data), env)
+        self.assertEqual(image, receipt.verify(GitHubFixture(data), {**env, "GITHUB_RUN_ID": "8"}))
         data["runs/8/attempts/1"].update(status="completed", conclusion="failure")
-        receipt.verify(GitHubFixture(data), {**env, "GITHUB_RUN_ID": "8", "GITHUB_RUN_ATTEMPT": "2"}, image)
+        receipt.verify(GitHubFixture(data), {**env, "GITHUB_RUN_ID": "8", "GITHUB_RUN_ATTEMPT": "2"})
+
+    def test_receipt_must_match_requested_root_repository_and_source_sha(self):
+        env, _, data = self.fixture()
+        for override in [
+            {"IMAGE_REF": env["IMAGE_REF"].rsplit("@", 1)[0] + "@sha256:" + "f" * 64},
+            {"EXPECTED_SOURCE": "https://github.com/aardex/other"},
+        ]:
+            with self.subTest(override=override), self.assertRaisesRegex(ValueError, "requested root and source"):
+                receipt.verify(GitHubFixture(data), {**env, **override})
+        with self.assertRaisesRegex(ValueError, "expected protected-branch"):
+            receipt.verify(GitHubFixture(data), {**env, "EXPECTED_SHA": "f" * 40})
 
     def test_rejects_unqualified_or_unavailable_receipts(self):
-        env, image, data = self.fixture()
+        env, _, data = self.fixture()
         for key, update, error in [
             ("runs/8/attempts/1", {"referenced_workflows": []}, "approved immutable"),
             ("runs/8/attempts/1", {"path": ".github/workflows/untrusted.yml"}, "protected-branch"),
@@ -235,23 +251,23 @@ class PublicationReceipt(unittest.TestCase):
                 bad = copy.deepcopy(data)
                 bad[key].update(update)
                 with self.assertRaisesRegex(ValueError, error):
-                    receipt.verify(GitHubFixture(bad), env, image)
+                    receipt.verify(GitHubFixture(bad), env)
         with self.assertRaisesRegex(ValueError, "Invalid publication receipt"):
-            receipt.verify(GitHubFixture(data), {**env, "RECEIPT_LOCATOR": ""}, image)
+            receipt.verify(GitHubFixture(data), {**env, "RECEIPT_LOCATOR": ""})
         data["artifacts/11"].update(name="unrelated-artifact")
         with self.assertRaisesRegex(ValueError, "does not belong"):
-            receipt.verify(GitHubFixture(data), env, image)
+            receipt.verify(GitHubFixture(data), env)
 
     def test_same_run_derives_the_workflow_path_from_github(self):
-        env, image, data = self.fixture()
+        env, _, data = self.fixture()
         env.update(GITHUB_RUN_ID="8", EXPECTED_WORKFLOW="")
-        receipt.verify(GitHubFixture(data), env, image)
+        receipt.verify(GitHubFixture(data), env)
         env["GITHUB_WORKFLOW_REF"] = "aardex/fixture/.github/workflows/other.yml@refs/heads/main"
         with self.assertRaisesRegex(ValueError, "expected protected-branch"):
-            receipt.verify(GitHubFixture(data), env, image)
+            receipt.verify(GitHubFixture(data), env)
 
     def test_verifies_the_scan_policy_instead_of_trusting_a_boolean(self):
-        env, image, data = self.fixture()
+        env, _, data = self.fixture()
         with zipfile.ZipFile(io.BytesIO(data["artifacts/11/zip"])) as archive:
             evidence = json.loads(archive.read("publication-receipt.json"))
         scan = evidence["scan"]

@@ -322,8 +322,10 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo 'No valid image digest was produced.' >&2; exit 1; }
-          [[ "$(python3 "$TOOLS/registry.py" lookup "$REGISTRY" "$IMAGE" "$TAG")" == "$DIGEST" ]] ||
-            { echo 'The publication tag no longer identifies this root.' >&2; exit 1; }
+          if [[ "$POLICY" != strict ]]; then
+            [[ "$(python3 "$TOOLS/registry.py" lookup "$REGISTRY" "$IMAGE" "$TAG")" == "$DIGEST" ]] ||
+              { echo 'The publication tag no longer identifies this root.' >&2; exit 1; }
+          fi
           artifact="$(python3 "$TOOLS/registry.py" inspect "$REGISTRY" "$IMAGE" "$DIGEST" "$EXPECTED_SOURCE" "$SHA" "$POLICY")"
           runtime="$(jq -er .runtime_digest <<<"$artifact")"
           {
@@ -412,17 +414,18 @@ jobs:
           ARTIFACT_ID: ${{ steps.receipt.outputs.artifact-id }}
         run: |
           set -euo pipefail
-          if [[ "$POLICY" == strict || "$LOCK_REQUIRED" == true ]]; then
-            [[ "$LOCK_VERIFIED" == true ]] || { echo 'Required ACR lock was not verified.' >&2; exit 1; }
-          fi
-          if [[ "$POLICY" == strict || "$GATE" == block ]]; then
-            [[ "$SCAN_RESULT" == passed ]] || { echo 'Required runtime scan did not pass.' >&2; exit 1; }
-          fi
           locator=''
           if [[ "$POLICY" == strict ]]; then
             [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]] ||
               { echo 'Qualified publication receipt was not retained.' >&2; exit 1; }
             locator="$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/$ARTIFACT_ID"
+          else
+            if [[ "$LOCK_REQUIRED" == true ]]; then
+              [[ "$LOCK_VERIFIED" == true ]] || { echo 'Required ACR lock was not verified.' >&2; exit 1; }
+            fi
+            if [[ "$GATE" == block ]]; then
+              [[ "$SCAN_RESULT" == passed ]] || { echo 'Required runtime scan did not pass.' >&2; exit 1; }
+            fi
           fi
           python3 "$TOOLS/receipt.py" outputs "$IMAGE_REF" "$INSPECTION" "$locator"
 

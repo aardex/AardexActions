@@ -215,8 +215,9 @@ def inspect(registry, reference, source, expected_sha, strict=False):
     require(manifest.get("schemaVersion") == 2 and manifest.get("mediaType") in MANIFESTS,
             "Unsupported runnable OCI manifest.")
     config = registry.descriptor("blobs", manifest["config"])
-    require(config.get("os") == "linux" and config.get("architecture") == "amd64",
-            "The runtime configuration is not linux/amd64.")
+    if strict or root_media in INDEXES:
+        require(config.get("os") == "linux" and config.get("architecture") == "amd64",
+                "The runtime configuration is not linux/amd64.")
     labels = config.get("config", {}).get("Labels") or {}
     revision = labels.get("org.opencontainers.image.revision", "")
     require(labels.get("org.opencontainers.image.source") == source

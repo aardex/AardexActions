@@ -28,7 +28,8 @@ An attested index points to one runnable `linux/amd64` manifest and the native B
 - Set `promotion-policy: strict` and `expected-image-name`. In the same run, use `needs: publish` and pass
   the two outputs directly. For a separate run, pass the values from the stage summary and set the checked-in
   `publication-workflow` to the reviewed stage file. The promoter verifies GitHub's run, exact revision of the
-  shared publisher, artifact identity, runtime, attestations, scan policy and current root lock. Grant
+  shared publisher, receipt and scan artifact identity, scan policy and current root lock. It takes the
+  runtime and attestation results from the qualified receipt. Grant
   `contents: read` and `actions: read`. Keep the publisher and promoter pins aligned. An authorized rerun of an
   expired stage can reuse the same root and produce a fresh receipt.
 - Configure required reviewers and use `require-approval: true` wherever approval is required.
@@ -59,8 +60,9 @@ rollout permissions. The app identity needs registry pull access. Authentication
   blob references. A new tag must give a native HEAD 404 and the matching GET missing-manifest or missing-name
   code. Other errors hold publication. Azure CLI owns the lock update and readback.
 - **Receipt.** The GitHub archive contains the compact receipt. The promoter verifies the immutable archive
-  digest and binds its root, runtime, source and report IDs to the approved caller/run metadata and the
-  current ACR artifact. In the same run the caller passes the successful publish job's outputs. A separate
+  digest and binds the root, source and scan report to the approved caller/run metadata. It reads the exact
+  root's current lock from Azure CLI. Publication performs the registry content inspection once per
+  qualification. In the same run the caller passes the successful publish job's outputs. A separate
   stage must be a successful run of the reviewed workflow on the protected default branch. The caller
   workflow is trusted to upload only the shared publisher's receipt under its reserved artifact name.
   Another job in the trusted stage run, including a compromised action or dependency with artifact-upload

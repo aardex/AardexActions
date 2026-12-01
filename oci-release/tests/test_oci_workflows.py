@@ -100,14 +100,44 @@ class Promote(Step):
                                           ROLLBACK_REASON='Restore approved prior digest',
                                           APPROVED_ROLLBACK_REFS=REF).returncode)
 
-    def test_failed_qualification_cannot_call_azure_rollout(self):
-        fake = self.dir / 'az'
-        fake.write_text("#!/usr/bin/env bash\ntouch called-azure\n")
-        fake.chmod(0o755)
-        result = self.run_step(self.WF, 'Roll out the digest and wait for health',
-                               POLICY='strict', RECEIPT_OUTCOME='failure')
-        self.assertNotEqual(0, result.returncode)
-        self.assertFalse((self.dir / 'called-azure').exists())
+    def test_strict_verification_uses_receipt_then_live_root_lock(self):
+        artifact = json.dumps({'source': REPO_URL, 'revision': SHA, 'runtime_digest': DIGEST})
+        (self.dir / 'receipt.py').write_text(
+            f"import os\nif os.environ['RECEIPT_FAIL'] == 'true': raise SystemExit(4)\nprint({artifact!r})\n")
+        (self.dir / 'registry.py').write_text(
+            "import os, sys\nfrom pathlib import Path\n"
+            "assert sys.argv[1:] == ['verify-lock', os.environ['REGISTRY'], os.environ['IMAGE'], os.environ['DIGEST']]\n"
+            "Path('checked-lock').touch()\nraise SystemExit(int(os.environ['LOCK_STATUS']))\n")
+        values = dict(TOOLS=str(self.dir), POLICY='strict', REGISTRY=REGISTRY, IMAGE='mma-backend-api', DIGEST=DIGEST)
+        verify = 'Verify publication and source'
+        bad_receipt = self.run_step(self.WF, verify, **values, RECEIPT_FAIL='true', LOCK_STATUS='0')
+        self.assertEqual(4, bad_receipt.returncode)
+        self.assertFalse((self.dir / 'checked-lock').exists())
+        bad_lock = self.run_step(self.WF, verify, **values, RECEIPT_FAIL='false', LOCK_STATUS='5')
+        self.assertEqual(5, bad_lock.returncode)
+        self.assertEqual({}, self.outputs())
+        valid = self.run_step(self.WF, verify, **values, RECEIPT_FAIL='false', LOCK_STATUS='0')
+        self.assertEqual(0, valid.returncode, valid.stderr)
+        self.assertEqual({'revision': SHA, 'source': REPO_URL, 'runtime-digest': DIGEST}, self.outputs())
+        steps = next(iter(yaml.safe_load((ROOT / '.github' / 'workflows' / self.WF).read_text())['jobs'].values()))['steps']
+        i = next(i for i, step in enumerate(steps) if step.get('id') == 'verify')
+        self.assertNotIn('continue-on-error', steps[i])
+        self.assertEqual('rollout', steps[i + 1]['id'])
+        self.assertNotIn('if', steps[i + 1])  # GitHub's default success() condition applies.
+
+    def test_existing_modes_verify_the_configured_source(self):
+        artifact = json.dumps({'source': REPO_URL, 'revision': SHA, 'runtime_digest': DIGEST})
+        (self.dir / 'registry.py').write_text(
+            "import os, sys\n"
+            "keys = ('REGISTRY', 'IMAGE', 'DIGEST', 'EXPECTED_SOURCE', 'EXPECTED_SHA', 'POLICY')\n"
+            f"assert sys.argv[1:] == ['inspect'] + [os.environ[key] for key in keys]\nprint({artifact!r})\n")
+        for policy, expected in [('legacy', ''), ('historical-rollback', SHA)]:
+            with self.subTest(policy=policy):
+                result = self.run_step(self.WF, 'Verify publication and source', TOOLS=str(self.dir),
+                                       POLICY=policy, REGISTRY=REGISTRY, IMAGE='mma-backend-api', DIGEST=DIGEST,
+                                       EXPECTED_SOURCE=REPO_URL, EXPECTED_SHA=expected)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertEqual(SHA, self.outputs()['revision'])
 
     def rollout(self, health_sequence, fail_app='', wait='true'):
         # All Azure commands are replaced by a stateful local executable.
@@ -247,6 +277,18 @@ class Publish(Step):
                                REGISTRY=REGISTRY, IMAGE='mma-backend-api', TAG='fixture', TOOLS=str(self.dir))
         self.assertEqual(0, result.returncode)
         self.assertEqual(DIGEST, self.outputs()['digest'])
+
+    def test_strict_resolves_the_pushed_root_without_a_second_tag_lookup(self):
+        tool = self.dir / 'registry.py'
+        tool.write_text(
+            "import sys\n"
+            f"assert sys.argv[1:] == ['inspect', {REGISTRY!r}, 'mma-backend-api', {DIGEST!r}, {REPO_URL!r}, {SHA!r}, 'strict']\n"
+            f"print({json.dumps({'runtime_digest': DIGEST})!r})\n")
+        result = self.run_step(self.WF, 'Resolve content-addressed reference', TOOLS=str(self.dir),
+                               POLICY='strict', REGISTRY=REGISTRY, IMAGE='mma-backend-api', TAG='fixture',
+                               DIGEST=DIGEST, EXPECTED_SOURCE=REPO_URL, SHA=SHA)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(REF, self.outputs()['image-ref'])
 
     def lock(self, response='', *, required='true', update_status=0, show_status=0, policy='legacy'):
         fake = self.dir / 'az'
