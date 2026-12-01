@@ -63,12 +63,18 @@ rollout permissions. The app identity needs registry pull access. Authentication
   current ACR artifact. In the same run the caller passes the successful publish job's outputs. A separate
   stage must be a successful run of the reviewed workflow on the protected default branch. The caller
   workflow is trusted to upload only the shared publisher's receipt under its reserved artifact name.
-  An already-compromised trusted workflow can fabricate an artifact in its own run. Protected workflow
-  changes, reviewed pins, private runner access and environment approval are the existing controls for that risk.
+  Another job in the trusted stage run, including a compromised action or dependency with artifact-upload
+  access, could fabricate a receipt in that run. Keep the stage small. Protected workflow changes, reviewed
+  pins, private runner access and environment approval are the existing controls.
 - **Scan.** Trivy supplies the SARIF target, digest and findings. Keep the report private and use it to inspect a
   held publication. For optional exceptions, the existing runner yq parses the native YAML. One literal
   tracked filename, scoped paths and an expiry prevent an unintended or indefinite override. Trivy applies
   the suppression and expiry.
+
+For a held tag lookup, inspect the native `crane digest <registry>/<image>:<tag>` result on an approved
+read-only runner. Use `az acr repository show` for lock attributes. For a held scan, read the private SARIF.
+For a rejected receipt, compare the stage path, branch, opaque locator and paired workflow pins in the
+GitHub run before retrying.
 
 ## Legacy callers and historical rollback
 
