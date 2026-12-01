@@ -16,8 +16,18 @@ sys.path.insert(0, str(ROOT))
 import release as r
 
 
+def tool_environment():
+    # Only operating-system tool lookup and temporary directory settings are inherited.
+    return {name: os.environ[name] for name in ('PATH', 'TMPDIR', 'TMP', 'TEMP') if name in os.environ}
+
+
+def git_fixture_environment():
+    return dict(tool_environment(), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1',
+                GIT_ALLOW_PROTOCOL='file')
+
+
 def cmd(*args, data=None):
-    return subprocess.check_output(args, input=data, text=True).strip()
+    return subprocess.check_output(args, input=data, text=True, env=git_fixture_environment()).strip()
 
 
 class FakeGitHub:
@@ -101,11 +111,12 @@ class FakeGitHub:
         if path.startswith('/releases/tags/'):
             return self.records.get(path.rsplit('/', 1)[1])
         if path == '/git/ref/heads/' + self.config.branch:
-            result = subprocess.run(['git', 'rev-parse', '--verify', self.config.branch], capture_output=True, text=True)
+            result = subprocess.run(['git', 'rev-parse', '--verify', self.config.branch],
+                                    env=git_fixture_environment(), capture_output=True, text=True)
             return {'object': {'sha': result.stdout.strip()}} if result.returncode == 0 else None
         if path == '/git/trees':
             with tempfile.TemporaryDirectory() as temp:
-                env = dict(os.environ, GIT_INDEX_FILE=temp + '/index')
+                env = dict(git_fixture_environment(), GIT_INDEX_FILE=temp + '/index')
                 subprocess.run(['git', 'read-tree', data['base_tree']], env=env, check=True)
                 for entry in data['tree']:
                     blob = cmd('git', 'hash-object', '-w', '--stdin', data=entry['content'])
@@ -130,7 +141,8 @@ class FakeGitHub:
         if path == '/git/refs/heads/' + self.config.branch:
             assert data['force'] is False
             old = r.git('rev-parse', self.config.branch)
-            subprocess.run(['git', 'merge-base', '--is-ancestor', old, data['sha']], check=True)
+            subprocess.run(['git', 'merge-base', '--is-ancestor', old, data['sha']],
+                           env=git_fixture_environment(), check=True)
             cmd('git', 'update-ref', 'refs/heads/' + self.config.branch, data['sha'])
             return {}
         if path == '/releases':
@@ -175,14 +187,11 @@ class Fixture(unittest.TestCase):
         self.opener = patch.object(r.urllib.request.OpenerDirector, 'open', side_effect=AssertionError('Network forbidden in fixture'))
         self.opener.start()
         self.addCleanup(self.opener.stop)
-        clean_env = {k: v for k, v in os.environ.items() if k not in
-                     ('GH_TOKEN', 'GITHUB_TOKEN', 'GITHUB_OUTPUT') and not k.startswith('RELEASE_')}
-        clean_env.update(RELEASE_IMMUTABILITY_CONFIRMED='true', GIT_CONFIG_GLOBAL='/dev/null',
-                         GIT_CONFIG_NOSYSTEM='1', GITHUB_RUN_ID='100', GITHUB_RUN_ATTEMPT='1',
-                         GITHUB_WORKFLOW_REF='example/service/.github/workflows/release.yml@refs/heads/main',
-                         GITHUB_WORKFLOW_SHA='a' * 40)
-        self.env = patch.dict(os.environ, clean_env, clear=True)
-        self.env.start()
+        environment = dict(git_fixture_environment(), RELEASE_IMMUTABILITY_CONFIRMED='true',
+                           GITHUB_RUN_ID='100', GITHUB_RUN_ATTEMPT='1',
+                           GITHUB_WORKFLOW_REF='example/service/.github/workflows/release.yml@refs/heads/main',
+                           GITHUB_WORKFLOW_SHA='a' * 40)
+        self.enterContext(patch.dict(os.environ, environment, clear=True))
         self.temp = tempfile.TemporaryDirectory()
         self.old = os.getcwd()
         os.chdir(self.temp.name)
@@ -206,7 +215,6 @@ class Fixture(unittest.TestCase):
     def tearDown(self):
         os.chdir(self.old)
         self.temp.cleanup()
-        self.env.stop()
 
     def change(self, title):
         Path('source.txt').write_text(title + str(len(self.api.prs)))
@@ -930,11 +938,24 @@ class Configuration(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     r.Config(**config)
 
+    def test_git_fixture_environment_drops_ambient_credentials_and_configuration(self):
+        tool_settings = {'PATH': '/fixture/bin', 'TMPDIR': '/fixture/tmp',
+                         'TMP': '/fixture/tmp', 'TEMP': '/fixture/tmp'}
+        ignored_names = ('GH_TOKEN', 'GITHUB_TOKEN', 'NODE_AUTH_TOKEN', 'PAT_TOKEN',
+                         'OP_SERVICE_ACCOUNT_TOKEN', 'AZURE_CLIENT_SECRET', 'GIT_CONFIG_COUNT',
+                         'GIT_CONFIG_VALUE_0', 'HTTPS_PROXY', 'PYTHONPATH', 'FUTURE_CREDENTIAL')
+        ambient = dict.fromkeys(ignored_names, 'synthetic-ambient-marker')
+        with patch.dict(os.environ, {**tool_settings, **ambient}, clear=True), \
+             patch.object(subprocess, 'check_output', return_value='fixture') as git:
+            self.assertEqual(tool_settings, tool_environment())
+            self.assertEqual('fixture', cmd('git', '--version'))
+        self.assertEqual(dict(tool_settings, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1',
+                              GIT_ALLOW_PROTOCOL='file'), git.call_args.kwargs['env'])
+
     def test_isolated_python_ignores_consumer_module_shadowing(self):
         with tempfile.TemporaryDirectory() as temp:
             Path(temp, 'json.py').write_text("raise RuntimeError('UNTRUSTED_MODULE_EXECUTED')\n")
-            env = {k: v for k, v in os.environ.items() if not k.startswith('RELEASE_')}
-            env['RELEASE_VERSION_FILE'] = '../invalid'
+            env = dict(tool_environment(), RELEASE_VERSION_FILE='../invalid')
             result = subprocess.run([sys.executable, '-I', str(ROOT / 'release.py'), 'validate-pr', '--pr', '99'],
                                     cwd=temp, env=env, capture_output=True, text=True)
             self.assertEqual(1, result.returncode)
@@ -943,7 +964,9 @@ class Configuration(unittest.TestCase):
 
     def test_api_errors_never_log_token_or_response(self):
         env = {'GITHUB_REPOSITORY': 'example/service', 'GH_TOKEN': 'fixture-secret-value'}
-        with patch.dict(os.environ, env):
+        with patch.dict(os.environ, {'NODE_AUTH_TOKEN': 'synthetic-ambient-marker'}, clear=True), \
+             patch.dict(os.environ, env, clear=True):
+            self.assertNotIn('NODE_AUTH_TOKEN', os.environ)
             api = r.GitHub()
             errors = [r.urllib.error.HTTPError(api.root, 403, 'fixture-secret-value', {}, None),
                       r.urllib.error.URLError('fixture-secret-value')]
@@ -956,7 +979,8 @@ class Configuration(unittest.TestCase):
                     error.close()
 
     def test_binary_upload_uses_fixed_github_host_and_explicit_length(self):
-        with patch.dict(os.environ, {'GITHUB_REPOSITORY': 'example/service', 'GH_TOKEN': 'fixture-secret-value'}):
+        with patch.dict(os.environ, {'GITHUB_REPOSITORY': 'example/service',
+                                     'GH_TOKEN': 'fixture-secret-value'}, clear=True):
             api = r.GitHub()
             payload = io.BytesIO(b'fixture')
             with patch.object(r.urllib.request.OpenerDirector, 'open') as request:
