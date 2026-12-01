@@ -3,8 +3,12 @@ require 'date'
 require 'yaml'
 
 begin
-  raise ArgumentError unless ARGV.first.match?(/\.ya?ml\z/)
-  document = YAML.safe_load(File.read(ARGV.first), permitted_classes: [Date])
+  path = ARGV.fetch(0)
+  # The upstream Trivy action splits ignore filenames on commas and shell whitespace.
+  raise ArgumentError unless path.match?(%r{\A[.A-Za-z0-9_][A-Za-z0-9_./-]*\.ya?ml\z})
+  raise ArgumentError if path.split('/').include?('..')
+  raise ArgumentError unless File.realpath(path).start_with?(Dir.pwd + '/')
+  document = YAML.safe_load(File.read(path), permitted_classes: [Date])
   raise ArgumentError unless document.is_a?(Hash) && (document.keys - %w[vulnerabilities misconfigurations secrets]).empty?
 
   %w[misconfigurations secrets].each do |section|

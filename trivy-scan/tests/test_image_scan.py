@@ -89,6 +89,14 @@ class ImageEvidence(unittest.TestCase):
         (self.directory / "ignore.yaml").write_text("vulnerabilities: [{id: CVE-2026-1234}]")
         self.assertNotEqual(0, self.config(CONFIG="config.yaml", IGNORE="ignore.yaml").returncode)
 
+    def test_exception_path_cannot_select_a_different_file_in_the_upstream_action(self):
+        for name in ['ignore.yaml', ',ignore.yaml', ' ignore.yaml', 'ignore*.yaml']:
+            (self.directory / name).write_text('vulnerabilities: []\n')
+        self.assertEqual(0, self.config(IGNORE='ignore.yaml').returncode)
+        for name in [',ignore.yaml', ' ignore.yaml', 'ignore*.yaml', './sub/../ignore.yaml']:
+            with self.subTest(name=name):
+                self.assertNotEqual(0, self.config(IGNORE=name).returncode)
+
     def test_inherited_image_policy_and_bad_reference_fail(self):
         large_env = {f"ZZ_FIXTURE_{number:04d}": "x" for number in range(2500)}
         self.assertNotEqual(0, self.config(TRIVY_IGNORE_STATUS="affected", **large_env).returncode)
