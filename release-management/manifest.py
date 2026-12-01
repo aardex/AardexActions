@@ -194,7 +194,7 @@ def collect_checks(api, head, sha):
     return sorted(checks, key=lambda c: (c['checked_sha'], c['kind'], c['name'], c.get('id', 0)))
 
 
-def generate(api, wanted, sha, gate_evidence=None):
+def generate(api, wanted, sha, gate_evidence=None, attachments=()):
     metadata, p = wanted['metadata'], wanted['release_pr']
     try:
         run_id, attempt = int(os.environ['GITHUB_RUN_ID']), int(os.environ['GITHUB_RUN_ATTEMPT'])
@@ -223,17 +223,35 @@ def generate(api, wanted, sha, gate_evidence=None):
     }
     if gate_evidence is not None:
         document['gate_evidence'] = gate_evidence
+    if attachments:
+        shape(document['artifacts'], SCHEMA['properties']['artifacts'], '$.artifacts')
+        items = document['artifacts'].get('items', [])
+        prefix = f'https://github.com/{api.repo}/releases/download/{document["release"]["tag"]}/'
+        described = {item['reference'] for item in items}
+        for attachment in attachments:
+            reference = prefix + attachment.name
+            require(reference not in described, 'Release attachment is already declared in manifest-data')
+            items.append({'type': 'binary', 'reference': reference, 'digest': attachment.digest,
+                          'release_sha': sha, 'verification': 'declared'})
+        document['artifacts'] = {'state': 'available', 'items': items}
     validate(document, api.repo, metadata, sha, p['head']['sha'], api.config.tag_prefix)
     return document
 
 
-def verify_asset(api, release_id, payload, asset_id):
-    require(type(asset_id) is int and asset_id > 0, 'Invalid manifest asset id')
-    matches = [a for a in api.pages(f'/releases/{release_id}/assets') if a['name'] == 'release-manifest.json']
-    require(len(matches) == 1 and matches[0]['id'] == asset_id, 'Manifest asset missing or conflicting')
-    # Authenticated fixed GitHub API metadata, including server-computed digest.
-    asset = api.request(f'/releases/assets/{asset_id}')
-    require(asset.get('id') == asset_id and asset.get('name') == 'release-manifest.json'
-            and asset.get('state') == 'uploaded' and asset.get('size') == len(payload)
-            and asset.get('digest') == 'sha256:' + hashlib.sha256(payload).hexdigest(),
-            'Manifest asset integrity mismatch; reconcile partial publication manually')
+def verify_asset(api, release_id, payload, asset_id, attachments=None):
+    expected = {'release-manifest.json': (asset_id, len(payload), 'sha256:' + hashlib.sha256(payload).hexdigest())}
+    expected.update(attachments or {})
+    listed = api.pages(f'/releases/{release_id}/assets')
+    if attachments:
+        require(len(listed) == len(expected) and {a['name'] for a in listed} == expected.keys(),
+                'GitHub Release asset set missing or conflicting; reconcile partial publication manually')
+    for name, (identifier, size, digest) in expected.items():
+        require(type(identifier) is int and identifier > 0, 'Invalid GitHub Release asset id')
+        matches = [a for a in listed if a['name'] == name]
+        require(len(matches) == 1 and matches[0]['id'] == identifier, 'GitHub Release asset missing or conflicting')
+        # Authenticated fixed GitHub API metadata, including server-computed digest.
+        asset = api.request(f'/releases/assets/{identifier}')
+        require(asset.get('id') == identifier and asset.get('name') == name
+                and asset.get('state') == 'uploaded' and asset.get('size') == size
+                and asset.get('digest') == digest,
+                'GitHub Release asset integrity mismatch; reconcile partial publication manually')

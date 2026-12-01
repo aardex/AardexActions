@@ -66,6 +66,17 @@ class FakeGitHub:
         self.mutations.append(('upload-manifest', 'POST', None))
         return asset
 
+    def upload_asset(self, release_id, name, payload, size):
+        assert self.records[next(iter(self.records))]['draft'] is True
+        data = payload.read()
+        assert len(data) == size
+        asset_id = 10 + len(self.assets)
+        asset = {'id': asset_id, 'name': name, 'state': 'uploaded', 'size': size,
+                 'digest': 'sha256:' + hashlib.sha256(data).hexdigest()}
+        self.assets[asset_id] = asset
+        self.mutations.append(('upload-' + name, 'POST', None))
+        return asset
+
     def pr(self, number):
         return next(p for p in self.prs if p['number'] == number)
 
@@ -524,6 +535,77 @@ class Fixture(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Duplicate Git tag'):
             r.publish(self.api, p['number'])
 
+    def stage_release_assets(self, sha, files):
+        runner_temp = Path(self.temp.name, 'runner')
+        stage = runner_temp / 'release-assets'
+        stage.mkdir(parents=True)
+        digests = {name: 'sha256:' + hashlib.sha256(data).hexdigest() for name, data in files.items()}
+        for name, data in files.items():
+            (stage / name).write_bytes(data)
+        self.enterContext(patch.dict(os.environ, {'RUNNER_TEMP': str(runner_temp), 'RELEASE_ASSETS': json.dumps(
+            {'source_sha': sha, 'files': digests})}))
+        return stage, digests
+
+    def test_release_attaches_exact_assets_before_finalizing(self):
+        p, sha = self.pending_publication()
+        _, digests = self.stage_release_assets(sha, {'V4.zip': b'fixture archive', 'checksums.sha256': b'fixture checksum'})
+        self.api.mutations.clear()
+        r.publish(self.api, p['number'])
+        self.assertEqual(['/git/refs', '/releases', 'upload-manifest', 'upload-V4.zip',
+                          'upload-checksums.sha256', '/releases/1'], [op for op, _, _ in self.api.mutations])
+        self.assertEqual({'release-manifest.json', *digests}, {asset['name'] for asset in self.api.assets.values()})
+        items = json.loads(self.api.manifest_payload)['artifacts']['items']
+        self.assertEqual([
+            {'type': 'binary', 'reference': f'https://github.com/example/service/releases/download/v1.0.1/{name}',
+             'digest': digests[name], 'release_sha': sha, 'verification': 'declared'}
+            for name in sorted(digests)
+        ], items)
+
+    def test_wrong_local_asset_digest_blocks_before_any_mutation(self):
+        p, sha = self.pending_publication()
+        stage, _ = self.stage_release_assets(sha, {'V4.zip': b'fixture archive'})
+        (stage / 'V4.zip').write_bytes(b'changed archive')
+        self.api.mutations.clear()
+        with self.assertRaisesRegex(ValueError, 'Release asset digest mismatch'):
+            r.publish(self.api, p['number'])
+        self.assertFalse(self.api.mutations)
+
+    def test_invalid_asset_identity_blocks_before_any_mutation(self):
+        p, sha = self.pending_publication()
+        stage, digests = self.stage_release_assets(sha, {'V4.zip': b'fixture archive'})
+        digest = digests['V4.zip']
+        self.api.mutations.clear()
+        cases = [
+            ({'source_sha': 'b' * 40, 'files': digests}, 'exact approved release SHA'),
+            ({'source_sha': sha, 'files': {'../V4.zip': digest}}, 'Invalid release asset filename'),
+            ({'source_sha': sha, 'files': {'Release-Manifest.json': digest}}, 'reserved release asset name'),
+            ({'source_sha': sha, 'files': {'V4.zip': digest, 'v4.zip': digest}}, 'Duplicate or reserved'),
+        ]
+        for spec, error in cases:
+            with self.subTest(error=error), patch.dict(os.environ, RELEASE_ASSETS=json.dumps(spec)):
+                with self.assertRaisesRegex(ValueError, error):
+                    r.publish(self.api, p['number'])
+        (stage / 'V4.zip').rename(stage / 'actual.zip')
+        (stage / 'V4.zip').symlink_to(stage / 'actual.zip')
+        with self.assertRaisesRegex(ValueError, 'Cannot read staged release assets'):
+            r.publish(self.api, p['number'])
+        self.assertFalse(self.api.mutations)
+
+    def test_bad_release_asset_readback_keeps_draft(self):
+        p, sha = self.pending_publication()
+        self.stage_release_assets(sha, {'V4.zip': b'fixture archive'})
+        original = self.api.upload_asset
+        def incorrect_digest(*args):
+            asset = original(*args)
+            asset['digest'] = None
+            return asset
+        with patch.object(self.api, 'upload_asset', side_effect=incorrect_digest):
+            with self.assertRaisesRegex(ValueError, 'asset integrity mismatch'):
+                r.publish(self.api, p['number'])
+        self.assertTrue(self.api.records['v1.0.1']['draft'])
+        with self.assertRaisesRegex(ValueError, 'Duplicate Git tag'):
+            r.publish(self.api, p['number'])
+
     def test_published_identity_readback_must_agree(self):
         p, _ = self.pending_publication()
         original = self.api.request
@@ -872,6 +954,27 @@ class Configuration(unittest.TestCase):
                     self.assertNotIn(env['GH_TOKEN'], str(caught.exception))
                 if isinstance(error, r.urllib.error.HTTPError):
                     error.close()
+
+    def test_binary_upload_uses_fixed_github_host_and_explicit_length(self):
+        with patch.dict(os.environ, {'GITHUB_REPOSITORY': 'example/service', 'GH_TOKEN': 'fixture-secret-value'}):
+            api = r.GitHub()
+            payload = io.BytesIO(b'fixture')
+            with patch.object(r.urllib.request.OpenerDirector, 'open') as request:
+                request.return_value.__enter__.return_value.read.return_value = b'{"id": 67}'
+                self.assertEqual({'id': 67}, api.upload_asset(13, '14.0.2.zip', payload, 7))
+                req = request.call_args.args[0]
+                self.assertEqual('POST', req.get_method())
+                self.assertEqual('https://uploads.github.com/repos/example/service/releases/13/assets?name=14.0.2.zip',
+                                 req.full_url)
+                self.assertIs(payload, req.data)
+                self.assertEqual('7', req.get_header('Content-length'))
+                self.assertEqual('application/octet-stream', req.get_header('Content-type'))
+                for url in ('https://uploads.github.com.evil.invalid/repos/example/service/releases/13/assets?name=V4.zip',
+                            'https://uploads.github.com/repos/example/other/releases/13/assets?name=V4.zip',
+                            'https://uploads.github.com/repos/example/service/releases/13/assets?name=V4.zip&other=1'):
+                    with self.assertRaisesRegex(ValueError, 'Untrusted authenticated URL'):
+                        api.json_request(url, 'POST', payload, size=7)
+                request.assert_called_once()
 
     def test_fetch_credentials_are_not_command_arguments_or_persistent(self):
         with patch.dict(os.environ, {'GITHUB_REPOSITORY': 'example/service', 'GH_TOKEN': 'fixture-secret-value'}):
