@@ -1,4 +1,5 @@
 """Offline apply diagnostics tests using synthetic output and fake Terraform."""
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -73,7 +74,31 @@ class ApplySummaryTests(unittest.TestCase):
         self.assertIn('5 added, 7 changed, 1 destroyed', summary)
         self.assertNotIn('synthetic-secret', summary)
 
-    def test_failed_apply_publishes_only_bounded_stderr_in_default_mode(self):
+    def test_reviewed_apply_diagnoses_provider_failure_using_the_verified_plan(self):
+        manifest = ACTION.parent / 'terraform-apply-saved/action.yml'
+        for name in ('Verify checkout and initialize', 'Apply reviewed plan'):
+            step = manifest.read_text().split(f'    - name: {name}\n', 1)[1].split('\n    - name:', 1)[0]
+            self.assertIn('TERRAFORM_DIAGNOSTICS_MODE: ${{ inputs.apply-summary-mode }}', step)
+        plan = self.root / 'saved.tfplan'
+        payload = b'synthetic binary plan contents'
+        plan.write_bytes(payload)
+        script = block(manifest, 'Apply reviewed plan').replace('${{ github.action_path }}', '$ACTION_APPLY_PATH')
+        details = 'Error: 403 AuthorizationFailed\n  on main.tf line 12, in resource azure_fixture:'
+        env = dict(REVIEWED_PLAN_PATH=str(plan), PLAN_EXPIRES_AT='4102444800', FIXTURE_EXIT='17',
+                   FIXTURE_STDOUT='private apply stdout', FIXTURE_STDERR=details,
+                   TERRAFORM_DIAGNOSTICS_MODE='human-readable')
+        bad = self.bash(script, EXPECTED_SHA256='0' * 64, **env)
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn('checksum changed', bad.stderr)
+        self.assertFalse((self.root / 'summary').exists())
+        result = self.bash(script, EXPECTED_SHA256=hashlib.sha256(payload).hexdigest(), **env)
+        self.assertEqual(result.returncode, 17)
+        self.assertIn(details, (self.root / 'summary').read_text())
+        self.assertNotIn('private apply stdout', (self.root / 'summary').read_text())
+        self.assertNotIn(details, result.stdout + result.stderr)
+        self.assertEqual(plan.read_bytes(), payload)
+
+    def test_failed_apply_publishes_only_stderr_size_in_default_mode(self):
         result = self.bash('bash "$ACTION_PATH/run-terraform.sh" apply terraform apply',
                            FIXTURE_EXIT='17', FIXTURE_STDERR='discarded' + '&' * 33000 + '<failure>',
                            APPLY_SUMMARY_MODE='counts-only')
