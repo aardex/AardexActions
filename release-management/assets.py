@@ -31,8 +31,6 @@ def stage(stack, sha):
     raw = os.environ.get('RELEASE_ASSETS', '')
     if not raw:
         return []
-    if len(raw.encode('utf-8')) > 16384:
-        raise ValueError('Release assets specification exceeds 16 KiB')
     try:
         spec = json.loads(raw, object_pairs_hook=unique_mapping)
     except json.JSONDecodeError:

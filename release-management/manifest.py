@@ -249,9 +249,7 @@ def verify_asset(api, release_id, payload, asset_id, attachments=None):
         require(type(identifier) is int and identifier > 0, 'Invalid GitHub Release asset id')
         matches = [a for a in listed if a['name'] == name]
         require(len(matches) == 1 and matches[0]['id'] == identifier, 'GitHub Release asset missing or conflicting')
-        # Authenticated fixed GitHub API metadata, including server-computed digest.
-        asset = api.request(f'/releases/assets/{identifier}')
-        require(asset.get('id') == identifier and asset.get('name') == name
-                and asset.get('state') == 'uploaded' and asset.get('size') == size
+        asset = matches[0]
+        require(asset.get('state') == 'uploaded' and asset.get('size') == size
                 and asset.get('digest') == digest,
                 'GitHub Release asset integrity mismatch; reconcile partial publication manually')

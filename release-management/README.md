@@ -151,7 +151,7 @@ Historical releases without a manifest remain valid source boundaries under the 
 
 ## GitHub Release attachments
 
-Use the optional `release-assets` input when an existing distribution channel serves files from GitHub Releases. First use `resolve` and build or select qualified bytes from that exact merge SHA. Keep build and test in a separate job with read-only permissions. Transfer the resulting immutable CI artifact within the trusted run and stage its regular files directly under `$RUNNER_TEMP/release-assets/` in the publish job. Pass the original release SHA and SHA-256 digests from the trusted producer. The input is limited to 16 KiB and 32 entries. Names must be plain ASCII basenames with alphanumeric first and last characters and may include `.`, `_` and `-`. Case variants and the reserved `release-manifest.json` name are rejected. Each nonempty file must be smaller than 2 GiB.
+Use the optional `release-assets` input when an existing distribution channel serves files from GitHub Releases. First use `resolve` and build or select qualified bytes from that exact merge SHA. Keep build and test in a separate job with read-only permissions. Transfer the resulting immutable CI artifact within the trusted run and stage up to 32 regular files directly under `$RUNNER_TEMP/release-assets/` in the publish job. Pass the original release SHA and SHA-256 digests from the trusted producer. Names must be plain ASCII basenames with alphanumeric first and last characters and may include `.`, `_` and `-`. Case variants and the reserved `release-manifest.json` name are rejected. Each nonempty file must be smaller than 2 GiB.
 
 ```json
 {
@@ -160,7 +160,7 @@ Use the optional `release-assets` input when an existing distribution channel se
 }
 ```
 
-The publisher checks the SHA and local digests before creating a tag. It uploads the manifest and the named files to its own draft and checks the expected asset set, file sizes and GitHub digests before and after publication. The manifest records each attachment under `artifacts` using its download address and digest. The schema's `verification: declared` value still reflects that build provenance comes from the consumer. Existing supplemental artifact declarations can coexist, provided the same download reference is declared only once.
+The publisher checks the SHA and local digests before creating a tag. It uploads the manifest and the named files to its own draft and checks the expected asset set, file sizes and GitHub digests from the paginated release asset listing before and after publication. The manifest records each attachment under `artifacts` using its download address and digest. The schema's `verification: declared` value still reflects that build provenance comes from the consumer. Existing supplemental artifact declarations can coexist, provided the same download reference is declared only once.
 
 Use the existing checked release wrapper and pass `release-assets` only to its publish call. Keep publish authorization limited to trusted, reviewed workflow code. Preserve the consumer's filenames and tag compatibility when selecting the bootstrap version. Source-only and external-registry releases can omit this input.
 

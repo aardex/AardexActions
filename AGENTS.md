@@ -8,18 +8,6 @@ Use the shared [documentation-impact and release-readiness stewards](stewards/RE
 
 ## Simplicity and maintainability
 
-AardexActions is a thin orchestration and convention layer over standard engineering tools.
+AardexActions is a thin orchestration layer. Prefer native capabilities and keep consumer inputs and outputs minimal through shared defaults.
 
-- Prefer native GitHub Actions, Azure CLI, Terraform, Docker, BuildKit and security scanner capabilities.
-- Do not reimplement existing tool capabilities.
-- Centralize shared policy through sensible defaults.
-- Keep consumer workflow contracts minimal.
-- Introduce custom scripts only for concrete requirements that native tooling cannot satisfy adequately.
-- Prefer small, readable and testable helpers over complex shell orchestration.
-- Do not introduce additional runtime languages without a demonstrated benefit.
-- Preserve backward compatibility during migration and remove obsolete compatibility inputs once consumers have migrated.
-- Do not add complexity for speculative security scenarios, race conditions or future requirements without explaining the failure mode, likelihood, impact and maintenance cost, and obtaining explicit owner approval.
-
-Every substantial change must be reviewed for proportionality and maintainability, not only correctness and security.
-
-The objective is the smallest understandable implementation that meets approved requirements.
+Justify each custom mechanism with the concrete failure it prevents and why native tooling falls short. Obtain explicit owner approval for speculative robustness after explaining the failure, likelihood, impact and maintenance cost. Review substantial changes for proportionality and maintainability.

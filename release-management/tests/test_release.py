@@ -43,6 +43,7 @@ class FakeGitHub:
         self.trees = {}
         self.immutable = True
         self.assets = {}
+        self.asset_list_reads = []
         self.manifest_payload = None
 
     def pages(self, path, key=None):
@@ -58,7 +59,10 @@ class FakeGitHub:
             assert key == 'check_runs'
             return []
         if path.startswith('/releases/') and path.endswith('/assets'):
-            return list(self.assets.values())
+            release_id = int(path.split('/')[2])
+            record = next(record for record in self.records.values() if record['id'] == release_id)
+            self.asset_list_reads.append(record['draft'])
+            return [asset.copy() for asset in self.assets.values()]
         if path.startswith('/commits/'):
             sha = path.split('/')[2]
             return [p for p in self.prs if p.get('merge_commit_sha') == sha]
@@ -102,8 +106,6 @@ class FakeGitHub:
             return {'id': 100, 'run_attempt': 1, 'head_sha': r.git('rev-parse', self.config.trunk),
                     'path': '.github/workflows/release.yml',
                     'repository': {'full_name': self.repo}, 'status': 'in_progress', 'conclusion': None}
-        if path.startswith('/releases/assets/'):
-            return self.assets[int(path.rsplit('/', 1)[1])]
         if path == '/branches/' + r.quote(self.config.trunk, safe=''):
             return {'commit': {'sha': r.git('rev-parse', self.config.trunk)}}
         if path.startswith('/git/ref/tags/'):
@@ -562,6 +564,7 @@ class Fixture(unittest.TestCase):
         self.assertEqual(['/git/refs', '/releases', 'upload-manifest', 'upload-V4.zip',
                           'upload-checksums.sha256', '/releases/1'], [op for op, _, _ in self.api.mutations])
         self.assertEqual({'release-manifest.json', *digests}, {asset['name'] for asset in self.api.assets.values()})
+        self.assertEqual([True, True, False], self.api.asset_list_reads)
         items = json.loads(self.api.manifest_payload)['artifacts']['items']
         self.assertEqual([
             {'type': 'binary', 'reference': f'https://github.com/example/service/releases/download/v1.0.1/{name}',
@@ -602,12 +605,17 @@ class Fixture(unittest.TestCase):
     def test_bad_release_asset_readback_keeps_draft(self):
         p, sha = self.pending_publication()
         self.stage_release_assets(sha, {'V4.zip': b'fixture archive'})
-        original = self.api.upload_asset
-        def incorrect_digest(*args):
-            asset = original(*args)
-            asset['digest'] = None
-            return asset
-        with patch.object(self.api, 'upload_asset', side_effect=incorrect_digest):
+        original = self.api.pages
+
+        def incorrect_listed_digest(path, key=None):
+            rows = original(path, key)
+            if path == '/releases/1/assets':
+                for asset in rows:
+                    if asset['name'] == 'V4.zip':
+                        asset['digest'] = None
+            return rows
+
+        with patch.object(self.api, 'pages', side_effect=incorrect_listed_digest):
             with self.assertRaisesRegex(ValueError, 'asset integrity mismatch'):
                 r.publish(self.api, p['number'])
         self.assertTrue(self.api.records['v1.0.1']['draft'])
