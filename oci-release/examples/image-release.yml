@@ -1,23 +1,15 @@
-# Reference consumer workflow: build once, promote the same digest Alpha -> Beta -> Prod.
-# Replace REVIEWED_MERGED_SHA with the merged AardexActions commit that contains the OCI workflows.
-name: Image release
+# Install as .github/workflows/image-release.yml on the protected default branch.
+# Pin both calls to the same reviewed merged AardexActions revision before activation.
+name: Stage and promote the qualified image
 on:
   workflow_dispatch:
     inputs:
-      source_sha:
-        description: Exact commit to build (empty = this run's commit)
-        required: false
-        type: string
       image_ref:
-        description: Promote/rollback an existing digest instead of building (registry/repo@sha256:...)
-        required: false
+        description: Existing exact ACR root reference (leave empty to stage)
         type: string
-      target:
-        description: Last environment to promote to
-        required: true
-        type: choice
-        options: [alpha, beta, prod]
-        default: alpha
+      publication_receipt:
+        description: Run ID/attempt/artifact ID for the existing root
+        type: string
 
 permissions:
   contents: read
@@ -29,47 +21,33 @@ concurrency:
 
 jobs:
   publish:
-    if: inputs.image_ref == ''
+    if: inputs.image_ref == '' && inputs.publication_receipt == ''
     uses: aardex/AardexActions/.github/workflows/oci-publish.yml@REVIEWED_MERGED_SHA
     with:
       image-name: example-api
       dockerfile: docker/Dockerfile
-      source-ref: ${{ inputs.source_sha }}
-      credential-environment: alpha
+      credential-environment: oci-build
+      publication-policy: strict
       nuget-secret: true
     secrets:
       OP_CONNECT_TOKEN: ${{ secrets.OP_CONNECT_TOKEN }}
       NUGET_PAT: ${{ secrets.PAT_TOKEN }}
 
+  # Add a product-specific job here when qualification requires more than the
+  # shared checks. It must qualify the exact root before these promotion calls.
   alpha:
     needs: publish
-    if: always() && (needs.publish.result == 'success' || (needs.publish.result == 'skipped' && inputs.image_ref != ''))
+    if: >-
+      !cancelled() && (needs.publish.result == 'success' ||
+      (needs.publish.result == 'skipped' && inputs.image_ref != '' && inputs.publication_receipt != ''))
     uses: aardex/AardexActions/.github/workflows/oci-promote-containerapp.yml@REVIEWED_MERGED_SHA
     with:
       environment: alpha
+      promotion-policy: strict
       image-ref: ${{ needs.publish.outputs.image-ref || inputs.image_ref }}
-      container-apps: ca-example-api-${AZ_ENV}
-    secrets:
-      OP_CONNECT_TOKEN: ${{ secrets.OP_CONNECT_TOKEN }}
-
-  beta:
-    needs: [publish, alpha]
-    if: always() && needs.alpha.result == 'success' && inputs.target != 'alpha'
-    uses: aardex/AardexActions/.github/workflows/oci-promote-containerapp.yml@REVIEWED_MERGED_SHA
-    with:
-      environment: beta
-      image-ref: ${{ needs.publish.outputs.image-ref || inputs.image_ref }}
-      container-apps: ca-example-api-${AZ_ENV}
-    secrets:
-      OP_CONNECT_TOKEN: ${{ secrets.OP_CONNECT_TOKEN }}
-
-  prod:
-    needs: [publish, beta]
-    if: always() && needs.beta.result == 'success' && inputs.target == 'prod'
-    uses: aardex/AardexActions/.github/workflows/oci-promote-containerapp.yml@REVIEWED_MERGED_SHA
-    with:
-      environment: prod
-      image-ref: ${{ needs.publish.outputs.image-ref || inputs.image_ref }}
+      publication-receipt: ${{ needs.publish.outputs.publication-receipt || inputs.publication_receipt }}
+      publication-workflow: .github/workflows/image-release.yml
+      expected-image-name: example-api
       container-apps: ca-example-api-${AZ_ENV}
       require-approval: true
     secrets:

@@ -51,8 +51,28 @@ on:
         required: false
         type: string
         default: linux/amd64
+      publication-policy:
+        description: Legacy compatibility or strict Golden Path qualification
+        type: string
+        default: legacy
+      trivy-ignore-file:
+        description: Reviewed and expiring Trivy YAML exceptions, relative to the source checkout
+        type: string
+        default: ''
+      trivy-config-file:
+        description: Explicit Trivy config for legacy image scans
+        type: string
+        default: ''
+      vulnerability-severity:
+        description: Comma-separated severities for legacy image scans
+        type: string
+        default: HIGH,CRITICAL
+      vulnerability-ignore-unfixed:
+        description: Ignore unfixed findings for legacy image scans
+        type: boolean
+        default: true
       vulnerability-gate:
-        description: "report: scan and summarize; block: fail on unfixed CRITICAL/HIGH; off: no scan"
+        description: "report: scan and summarize; block: fail on selected vulnerabilities; off: no scan"
         required: false
         type: string
         default: report
@@ -82,11 +102,17 @@ on:
       immutable-lock-verified:
         description: Whether the exact digest passed the opt-in ACR lock readback
         value: ${{ jobs.publish.outputs.immutable-lock-verified }}
+      runtime-digest:
+        description: Exact linux/amd64 runtime manifest digest
+        value: ${{ jobs.publish.outputs.runtime-digest }}
+      publication-receipt:
+        description: Strict receipt locator as run ID, attempt and artifact ID separated by slashes
+        value: ${{ jobs.publish.outputs.publication-receipt }}
       image-ref:
         description: Content-addressed reference <registry>/<image-name>@sha256:<digest>
         value: ${{ jobs.publish.outputs.image-ref }}
       digest:
-        description: sha256 manifest digest
+        description: Exact root OCI digest
         value: ${{ jobs.publish.outputs.digest }}
       tag:
         description: Unique informational tag
@@ -103,27 +129,20 @@ permissions:
 
 jobs:
   publish:
-    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    runs-on: ${{ fromJSON(inputs.publication-policy == 'legacy' && inputs.runs-on || '{"group":"aardex"}') }}
     environment: ${{ inputs.credential-environment }}
     timeout-minutes: 60
+    concurrency:
+      group: en45-publish-${{ inputs.registry }}-${{ inputs.image-name }}
+      cancel-in-progress: false
     outputs:
-      image-ref: >-
-        ${{ (!inputs.require-immutable-lock ||
-          (steps.lock.outputs.verified == 'true' &&
-           (inputs.vulnerability-gate != 'block' || steps.scan.outcome == 'success'))) &&
-          steps.result.outputs.image-ref || '' }}
-      digest: >-
-        ${{ (!inputs.require-immutable-lock ||
-          (steps.lock.outputs.verified == 'true' &&
-           (inputs.vulnerability-gate != 'block' || steps.scan.outcome == 'success'))) &&
-          steps.result.outputs.digest || '' }}
+      image-ref: ${{ steps.qualified.outputs.image-ref }}
+      digest: ${{ steps.qualified.outputs.digest }}
+      runtime-digest: ${{ steps.qualified.outputs.runtime-digest }}
+      publication-receipt: ${{ steps.qualified.outputs.publication-receipt }}
       tag: ${{ steps.plan.outputs.tag }}
       source-sha: ${{ steps.plan.outputs.sha }}
-      manifest-data: >-
-        ${{ (!inputs.require-immutable-lock ||
-          (steps.lock.outputs.verified == 'true' &&
-           (inputs.vulnerability-gate != 'block' || steps.scan.outcome == 'success'))) &&
-          steps.result.outputs.manifest-data || '' }}
+      manifest-data: ${{ steps.qualified.outputs.manifest-data }}
       immutable-lock-verified: ${{ steps.lock.outputs.verified || 'false' }}
     steps:
       - name: Validate inputs
@@ -134,6 +153,11 @@ jobs:
           REGISTRY: ${{ inputs.registry }}
           GATE: ${{ inputs.vulnerability-gate }}
           BUILD_ARGS: ${{ inputs.build-args }}
+          POLICY: ${{ inputs.publication-policy }}
+          PLATFORMS: ${{ inputs.platforms }}
+          TRIVY_CONFIG: ${{ inputs.trivy-config-file }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PROTECTED_REF: ${{ github.ref_protected }}
         run: |
           set -euo pipefail
           [[ "$IMAGE" =~ ^[a-z0-9]+([._-][a-z0-9]+)*(/[a-z0-9]+([._-][a-z0-9]+)*)*$ ]] || { echo 'Invalid image-name.' >&2; exit 1; }
@@ -141,6 +165,17 @@ jobs:
           [[ -z "$VERSION" || "$VERSION" =~ ^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$ ]] || { echo 'Invalid version.' >&2; exit 1; }
           [[ "$REGISTRY" =~ ^[a-z0-9]+\.azurecr\.io$ ]] || { echo 'registry must be an Azure Container Registry login server.' >&2; exit 1; }
           [[ "$GATE" =~ ^(report|block|off)$ ]] || { echo 'vulnerability-gate must be report, block or off.' >&2; exit 1; }
+          [[ "$POLICY" =~ ^(legacy|strict)$ ]] || { echo 'publication-policy must be legacy or strict.' >&2; exit 1; }
+          if [[ "$POLICY" == strict ]]; then
+            [[ "$PLATFORMS" == linux/amd64 && -z "$TRIVY_CONFIG" && -z "$BUILD_ARGS" ]] || {
+              echo 'Strict publication requires linux/amd64, the shared Trivy config and no build arguments.' >&2; exit 1;
+            }
+            [[ -n "$DEFAULT_BRANCH" && "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" &&
+               "$PROTECTED_REF" == true && "$GITHUB_EVENT_NAME" =~ ^(push|workflow_dispatch)$ &&
+               "${SOURCE_REF:-$GITHUB_SHA}" == "$GITHUB_SHA" ]] || {
+              echo 'Strict publication requires the exact source SHA of a protected default-branch run.' >&2; exit 1;
+            }
+          fi
           if printf '%s\n' "$BUILD_ARGS" | grep -qiE '^[[:space:]]*"?NUGET_PAT[[:space:]]*='; then
             echo 'NUGET_PAT must not be a build argument; use nuget-secret.' >&2
             exit 1
@@ -156,10 +191,38 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
           EXPECTED: ${{ inputs.source-ref || github.sha }}
+          POLICY: ${{ inputs.publication-policy }}
+          IMAGE: ${{ inputs.image-name }}
+          CONTEXT: ${{ inputs.context }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
         run: |
           set -euo pipefail
           sha="$(git rev-parse HEAD)"
           [[ "$sha" == "$EXPECTED" ]] || { echo "Checked out $sha, expected $EXPECTED." >&2; exit 1; }
+          if [[ "$POLICY" == strict ]]; then
+            checkout_status="$(git status --porcelain --untracked-files=all)" || exit 1
+            [[ -z "$checkout_status" ]] ||
+              { echo 'Strict publication requires a clean source checkout.' >&2; exit 1; }
+            python3 - "$CONTEXT" "$DOCKERFILE" <<'PYTHON' || exit 1
+          from pathlib import Path
+          import subprocess
+          import sys
+
+          root = Path.cwd().resolve()
+          try:
+              context, dockerfile = map(Path, sys.argv[1:])
+              if context.is_absolute() or dockerfile.is_absolute():
+                  raise ValueError()
+              relative_file = dockerfile.resolve(strict=True).relative_to(root)
+              context.resolve(strict=True).relative_to(root)
+              if not context.is_dir() or not dockerfile.is_file():
+                  raise ValueError()
+              subprocess.run(["git", "ls-files", "--error-unmatch", "--", str(relative_file)],
+                             check=True, capture_output=True)
+          except (ValueError, OSError, subprocess.SubprocessError):
+              sys.exit("Strict publication requires a repository-relative context and a tracked Dockerfile.")
+          PYTHON
+          fi
           short="${sha:0:12}"
           tag="${VERSION:+$VERSION-}$short"
           [[ -n "$VERSION" ]] || tag="sha-$short"
@@ -167,7 +230,25 @@ jobs:
             echo "sha=$sha"
             echo "tag=$tag"
             echo "created=$(git show -s --format=%cI HEAD)"
+            key="$(printf '%s' "$IMAGE" | sha256sum | cut -d' ' -f1)"
+            echo "scan-name=oci-scan-$GITHUB_RUN_ATTEMPT-$key"
+            echo "receipt-name=oci-receipt-$GITHUB_RUN_ATTEMPT-$key"
           } >> "$GITHUB_OUTPUT"
+
+      - name: Load EN-45 tools at the reusable workflow revision
+        id: tools
+        env:
+          # The pinned actionlint predates GitHub.com's reusable-workflow job identity fields.
+          TOOLS_SHA: ${{ fromJSON(toJSON(job)).workflow_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$TOOLS_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo 'Reusable workflow SHA is unavailable.' >&2; exit 1; }
+          directory="$(mktemp -d "$RUNNER_TEMP/en45.XXXXXXXX")"
+          for file in registry.py receipt.py; do
+            curl --fail --silent --show-error --retry 2 --max-time 30 \
+              "https://raw.githubusercontent.com/aardex/AardexActions/$TOOLS_SHA/oci-release/$file" --output "$directory/$file"
+          done
+          printf 'path=%s\nsha=%s\n' "$directory" "$TOOLS_SHA" >> "$GITHUB_OUTPUT"
 
       - name: Load Azure automation credential
         uses: 1password/load-secrets-action@581a835fb51b8e7ec56b71cf2ffddd7e68bb25e0 # v2
@@ -192,39 +273,40 @@ jobs:
       - name: Reuse an image already published for this source
         id: existing
         env:
-          REF: ${{ inputs.registry }}/${{ inputs.image-name }}:${{ steps.plan.outputs.tag }}
-          SHA: ${{ steps.plan.outputs.sha }}
+          REGISTRY: ${{ inputs.registry }}
+          IMAGE: ${{ inputs.image-name }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          TOOLS: ${{ steps.tools.outputs.path }}
         run: |
           set -euo pipefail
-          if ! docker buildx imagetools inspect "$REF" > /dev/null 2>&1; then
-            echo 'found=false' >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          digest="$(docker buildx imagetools inspect "$REF" --format '{{json .Manifest}}' | jq -r .digest)"
-          revision="$(docker buildx imagetools inspect "$REF" --format '{{json .Image}}' | jq -r '.config.Labels["org.opencontainers.image.revision"] // empty')"
-          [[ "$revision" == "$SHA" ]] || {
-            echo "$REF exists but was not built from $SHA (revision label: ${revision:-none}). Refusing to overwrite." >&2
-            exit 1
-          }
-          echo 'found=true' >> "$GITHUB_OUTPUT"
+          digest="$(python3 "$TOOLS/registry.py" lookup "$REGISTRY" "$IMAGE" "$TAG")"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
-        if: steps.existing.outputs.found != 'true'
-        uses: docker/setup-buildx-action@v3
+        if: steps.existing.outputs.digest == ''
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          version: v0.35.0
+          driver: docker-container
+          driver-opts: image=moby/buildkit:v0.33.1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
 
       - name: Build and push once
         id: build
-        if: steps.existing.outputs.found != 'true'
-        uses: docker/build-push-action@v6
+        if: steps.existing.outputs.digest == ''
+        uses: docker/build-push-action@ee4ca427a2f43b6a16632044ca514c076267da23 # v6.19.0
         env:
-          NUGET_PAT_SECRET: ${{ secrets.NUGET_PAT }}
+          NUGET_PAT_SECRET: ${{ inputs.nuget-secret && secrets.NUGET_PAT || '' }}
+          BUILDX_GIT_INFO: 'true'
+          BUILDX_GIT_CHECK_DIRTY: 'true'
+          DOCKER_BUILD_SUMMARY: 'false'
+          DOCKER_BUILD_RECORD_UPLOAD: 'false'
         with:
           context: ${{ inputs.context }}
           file: ${{ inputs.dockerfile }}
           platforms: ${{ inputs.platforms }}
           push: true
-          provenance: false
+          provenance: ${{ inputs.publication-policy == 'strict' && 'mode=min,version=v1' || 'false' }}
+          sbom: ${{ inputs.publication-policy == 'strict' }}
           tags: ${{ inputs.registry }}/${{ inputs.image-name }}:${{ steps.plan.outputs.tag }}
           labels: |
             org.opencontainers.image.revision=${{ steps.plan.outputs.sha }}
@@ -239,30 +321,37 @@ jobs:
         env:
           REGISTRY: ${{ inputs.registry }}
           IMAGE: ${{ inputs.image-name }}
+          TAG: ${{ steps.plan.outputs.tag }}
           DIGEST: ${{ steps.existing.outputs.digest || steps.build.outputs.digest }}
           SHA: ${{ steps.plan.outputs.sha }}
+          EXPECTED_SOURCE: ${{ github.server_url }}/${{ github.repository }}
+          POLICY: ${{ inputs.publication-policy }}
+          TOOLS: ${{ steps.tools.outputs.path }}
         run: |
           set -euo pipefail
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo 'No valid image digest was produced.' >&2; exit 1; }
-          ref="$REGISTRY/$IMAGE@$DIGEST"
-          revision="$(docker buildx imagetools inspect "$ref" --format '{{json .Image}}' | jq -r '.config.Labels["org.opencontainers.image.revision"] // empty')"
-          [[ "$revision" == "$SHA" ]] || { echo "Published $ref does not carry revision $SHA." >&2; exit 1; }
-          manifest_data="$(jq -cn --arg ref "$ref" --arg digest "$DIGEST" --arg sha "$SHA" \
-            '{artifacts:{state:"available",items:[{type:"container",reference:$ref,digest:$digest,release_sha:$sha,verification:"declared"}]}}')"
+          [[ "$(python3 "$TOOLS/registry.py" lookup "$REGISTRY" "$IMAGE" "$TAG")" == "$DIGEST" ]] ||
+            { echo 'The publication tag no longer identifies this root.' >&2; exit 1; }
+          artifact="$(python3 "$TOOLS/registry.py" inspect "$REGISTRY" "$IMAGE" "$DIGEST" "$EXPECTED_SOURCE" "$SHA" "$POLICY")"
+          runtime="$(jq -er .runtime_digest <<<"$artifact")"
           {
-            echo "image-ref=$ref"
+            echo "image-ref=$REGISTRY/$IMAGE@$DIGEST"
+            echo "runtime-ref=$REGISTRY/$IMAGE@$runtime"
+            echo "runtime-digest=$runtime"
             echo "digest=$DIGEST"
-            echo "manifest-data=$manifest_data"
+            echo "inspection=$artifact"
           } >> "$GITHUB_OUTPUT"
 
       - name: Protect the published digest from deletion and overwrite
         id: lock
-        continue-on-error: ${{ !inputs.require-immutable-lock }}
+        continue-on-error: ${{ inputs.publication-policy != 'strict' && !inputs.require-immutable-lock }}
         env:
           REGISTRY: ${{ inputs.registry }}
           IMAGE: ${{ inputs.image-name }}
           DIGEST: ${{ steps.result.outputs.digest }}
-          REQUIRE_IMMUTABLE_LOCK: ${{ inputs.require-immutable-lock }}
+          REQUIRE_IMMUTABLE_LOCK: ${{ inputs.publication-policy == 'strict' || inputs.require-immutable-lock }}
+          POLICY: ${{ inputs.publication-policy }}
+          TAG: ${{ steps.plan.outputs.tag }}
         run: |
           set -euo pipefail
           registry="${REGISTRY%%.*}"
@@ -278,19 +367,91 @@ jobs:
               echo 'ACR did not confirm a readable, write-protected and delete-protected manifest for this digest.' >&2
               exit 1
             fi
+            if [[ "$POLICY" == strict ]]; then
+              if ! az acr repository update --name "$registry" --image "$IMAGE:$TAG" \
+                --delete-enabled false --write-enabled false --only-show-errors --output none ||
+                 ! az acr repository show --name "$registry" --image "$IMAGE:$TAG" --only-show-errors --output json |
+                   jq -es --arg digest "$DIGEST" 'length == 1 and (.[0] | .digest == $digest and
+                     .changeableAttributes.readEnabled == true and
+                     .changeableAttributes.writeEnabled == false and
+                     .changeableAttributes.deleteEnabled == false)' >/dev/null; then
+                echo 'ACR did not confirm the protected tag still identifies this digest.' >&2
+                exit 1
+              fi
+            fi
             echo 'verified=true' >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Scan the published digest
+      - name: Scan the published runtime digest
         id: scan
-        if: inputs.vulnerability-gate != 'off'
-        uses: aquasecurity/trivy-action@0.35.0
+        if: inputs.publication-policy == 'strict' || inputs.vulnerability-gate != 'off'
+        uses: aardex/AardexActions/trivy-scan@931b9d602da845c63ef64ec96bda70f3bf4231fd
         with:
-          image-ref: ${{ steps.result.outputs.image-ref }}
-          format: table
-          ignore-unfixed: true
-          severity: CRITICAL,HIGH
-          exit-code: ${{ inputs.vulnerability-gate == 'block' && '1' || '0' }}
+          scan-type: image
+          image-ref: ${{ steps.result.outputs.runtime-ref }}
+          severity: ${{ inputs.publication-policy == 'strict' && 'HIGH,CRITICAL' || inputs.vulnerability-severity }}
+          ignore-unfixed: ${{ (inputs.publication-policy != 'strict' && inputs.vulnerability-ignore-unfixed) && 'true' || 'false' }}
+          config-file: ${{ inputs.trivy-config-file }}
+          ignore-file: ${{ inputs.trivy-ignore-file }}
+          exit-code: ${{ (inputs.publication-policy == 'strict' || inputs.vulnerability-gate == 'block') && '1' || '0' }}
+          artifact-name: ${{ steps.plan.outputs.scan-name }}
+          retention-days: '30'
+
+      - name: Prepare the qualified publication receipt
+        if: inputs.publication-policy == 'strict'
+        env:
+          TOOLS: ${{ steps.tools.outputs.path }}
+          IMAGE_REF: ${{ steps.result.outputs.image-ref }}
+          INSPECTION: ${{ steps.result.outputs.inspection }}
+          LOCK_VERIFIED: ${{ steps.lock.outputs.verified }}
+          SCAN_POLICY: ${{ steps.scan.outputs.image-policy }}
+          SCAN_RESULT: ${{ steps.scan.outputs.image-result }}
+          REPORT_ID: ${{ steps.scan.outputs.report-artifact-id }}
+          REPORT_DIGEST: ${{ steps.scan.outputs.report-artifact-digest }}
+          PUBLISHER_SHA: ${{ steps.tools.outputs.sha }}
+        run: RECEIPT="$TOOLS/publication-receipt.json" python3 "$TOOLS/receipt.py" create
+
+      - name: Retain the qualified publication receipt
+        id: receipt
+        if: inputs.publication-policy == 'strict'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.plan.outputs.receipt-name }}
+          path: ${{ steps.tools.outputs.path }}/publication-receipt.json
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Finalize qualified publication
+        id: qualified
+        env:
+          TOOLS: ${{ steps.tools.outputs.path }}
+          IMAGE_REF: ${{ steps.result.outputs.image-ref }}
+          INSPECTION: ${{ steps.result.outputs.inspection }}
+          POLICY: ${{ inputs.publication-policy }}
+          LOCK_REQUIRED: ${{ inputs.require-immutable-lock }}
+          LOCK_VERIFIED: ${{ steps.lock.outputs.verified }}
+          GATE: ${{ inputs.vulnerability-gate }}
+          SCAN_RESULT: ${{ steps.scan.outputs.image-result }}
+          ARTIFACT_ID: ${{ steps.receipt.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.receipt.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          if [[ "$POLICY" == strict || "$LOCK_REQUIRED" == true ]]; then
+            [[ "$LOCK_VERIFIED" == true ]] || { echo 'Required ACR lock was not verified.' >&2; exit 1; }
+          fi
+          if [[ "$POLICY" == strict || "$GATE" == block ]]; then
+            [[ "$SCAN_RESULT" == passed ]] || { echo 'Required runtime scan did not pass.' >&2; exit 1; }
+          fi
+          locator=''
+          if [[ "$POLICY" == strict ]]; then
+            [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "${ARTIFACT_DIGEST#sha256:}" =~ ^[0-9a-f]{64}$ ]] ||
+              { echo 'Qualified publication receipt was not retained.' >&2; exit 1; }
+            locator="$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/$ARTIFACT_ID"
+          fi
+          python3 "$TOOLS/receipt.py" outputs "$IMAGE_REF" "$INSPECTION" "$locator"
+          if [[ "$POLICY" == strict ]]; then
+            printf 'EN45_RECEIPT_ARTIFACT %s sha256:%s\n' "$ARTIFACT_ID" "${ARTIFACT_DIGEST#sha256:}"
+          fi
 
       - name: Summarize
         if: always() && steps.result.outputs.image-ref != ''
@@ -298,12 +459,13 @@ jobs:
           REF: ${{ steps.result.outputs.image-ref }}
           TAG: ${{ steps.plan.outputs.tag }}
           SHA: ${{ steps.plan.outputs.sha }}
-          REUSED: ${{ steps.existing.outputs.found }}
+          REUSED: ${{ steps.existing.outputs.digest != '' }}
           LOCKED: ${{ steps.lock.outcome }}
           LOCK_VERIFIED: ${{ steps.lock.outputs.verified || 'false' }}
-          REQUIRE_IMMUTABLE_LOCK: ${{ inputs.require-immutable-lock }}
-          GATE: ${{ inputs.vulnerability-gate }}
-          SCAN: ${{ steps.scan.outcome }}
+          GATE: ${{ inputs.publication-policy == 'strict' && 'block' || inputs.vulnerability-gate }}
+          SCAN: ${{ steps.scan.outputs.image-result }}
+          QUALIFIED: ${{ steps.qualified.outcome }}
+          RECEIPT: ${{ steps.qualified.outputs.publication-receipt }}
         run: |
           {
             echo '## OCI publish once'
@@ -319,12 +481,11 @@ jobs:
             echo "| Vulnerability gate | \`$GATE\` |"
             echo "| Vulnerability scan outcome | \`${SCAN:-missing}\` |"
             echo
-            if [[ "$REQUIRE_IMMUTABLE_LOCK" == 'true' && "$LOCK_VERIFIED" != 'true' ]]; then
-              echo 'The digest is held pending successful lock verification.'
-            elif [[ "$GATE" == 'block' && "$SCAN" != 'success' ]]; then
-              echo 'The digest is held pending a successful required vulnerability scan.'
+            if [[ "$QUALIFIED" == success ]]; then
+              echo 'Promote this exact reference.'
+              [[ -z "$RECEIPT" ]] || printf 'Publication receipt %s\n' "$RECEIPT"
             else
-              echo 'Promote this exact reference; do not rebuild per environment.'
+              echo 'The digest is held. Inspect the failed qualification step before retrying.'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 

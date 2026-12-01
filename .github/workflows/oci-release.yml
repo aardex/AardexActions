@@ -22,7 +22,7 @@ jobs:
       - name: Run workflow step and manifest compatibility tests
         run: |
           python3 -m pip install -r release-management/requirements-ci.txt
-          python3 -m unittest discover -s oci-release/tests -v
+          env -i PATH="$PATH" HOME="$RUNNER_TEMP" python3 -m unittest discover -s oci-release/tests -v
       - name: Validate reusable workflows and example with pinned actionlint
         env:
           ACTIONLINT_TEMP: ${{ runner.temp }}/oci-actionlint

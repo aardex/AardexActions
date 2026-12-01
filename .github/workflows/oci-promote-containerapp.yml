@@ -36,6 +36,26 @@ on:
         required: false
         type: string
         default: ''
+      promotion-policy:
+        description: Legacy compatibility, strict qualification or protected historical rollback
+        type: string
+        default: legacy
+      expected-image-name:
+        description: Exact ACR repository name for strict promotion or historical rollback
+        type: string
+        default: ''
+      publication-receipt:
+        description: Strict receipt locator as run ID, attempt and artifact ID separated by slashes
+        type: string
+        default: ''
+      publication-workflow:
+        description: Reviewed caller workflow path that produced the strict receipt
+        type: string
+        default: ''
+      rollback-reason:
+        description: Reason recorded for an approved historical rollback
+        type: string
+        default: ''
       require-approval:
         description: Fail before any change unless GitHub recorded an approval of this run for this environment
         required: false
@@ -66,7 +86,7 @@ permissions:
 
 jobs:
   promote:
-    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    runs-on: ${{ fromJSON(inputs.promotion-policy == 'legacy' && inputs.runs-on || '{"group":"aardex"}') }}
     environment: ${{ inputs.environment }}
     timeout-minutes: 45
     concurrency:
@@ -81,6 +101,13 @@ jobs:
           IMAGE_REF: ${{ inputs.image-ref }}
           EXPECTED_REGISTRY: ${{ inputs.expected-registry }}
           EXPECTED_SHA: ${{ inputs.expected-source-sha }}
+          EXPECTED_IMAGE: ${{ inputs.expected-image-name }}
+          POLICY: ${{ inputs.promotion-policy }}
+          RECEIPT: ${{ inputs.publication-receipt }}
+          ROLLBACK_REASON: ${{ inputs.rollback-reason }}
+          APPROVED_ROLLBACK_REFS: ${{ vars.OCI_HISTORICAL_ROLLBACK_REFS }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PROTECTED_REF: ${{ github.ref_protected }}
         run: |
           set -euo pipefail
           [[ "$IMAGE_REF" =~ ^([a-z0-9]+\.azurecr\.io)/([a-z0-9]+([._/-][a-z0-9]+)*)@(sha256:[0-9a-f]{64})$ ]] || {
@@ -90,6 +117,22 @@ jobs:
           registry="${BASH_REMATCH[1]}"; repository="${BASH_REMATCH[2]}"; digest="${BASH_REMATCH[4]}"
           [[ "$registry" == "$EXPECTED_REGISTRY" ]] || { echo "Registry $registry is not the shared registry $EXPECTED_REGISTRY." >&2; exit 1; }
           [[ -z "$EXPECTED_SHA" || "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo 'expected-source-sha must be a full SHA.' >&2; exit 1; }
+          [[ "$POLICY" =~ ^(legacy|strict|historical-rollback)$ ]] ||
+            { echo 'Invalid promotion-policy.' >&2; exit 1; }
+          if [[ "$POLICY" != legacy ]]; then
+            [[ -n "$DEFAULT_BRANCH" && "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" &&
+               "$PROTECTED_REF" == true && "$repository" == "$EXPECTED_IMAGE" ]] ||
+              { echo 'Protected promotion requires the default branch and the expected ACR repository.' >&2; exit 1; }
+          fi
+          if [[ "$POLICY" == strict ]]; then
+            [[ "$RECEIPT" =~ ^[1-9][0-9]*/[1-9][0-9]*/[1-9][0-9]*$ ]] ||
+              { echo 'Strict promotion requires a publication receipt locator.' >&2; exit 1; }
+          elif [[ "$POLICY" == historical-rollback ]]; then
+            [[ -n "$EXPECTED_SHA" && "$ROLLBACK_REASON" =~ [^[:space:]] &&
+               "${#ROLLBACK_REASON}" -le 1000 ]] &&
+              grep -Fxq -- "$IMAGE_REF" <<<"$APPROVED_ROLLBACK_REFS" ||
+              { echo 'Historical rollback requires an approved exact digest, source SHA and reason.' >&2; exit 1; }
+          fi
           {
             echo "registry=$registry"
             echo "repository=$repository"
@@ -100,7 +143,7 @@ jobs:
         id: approval
         env:
           GH_TOKEN: ${{ github.token }}
-          REQUIRED: ${{ inputs.require-approval }}
+          REQUIRED: ${{ inputs.require-approval || inputs.promotion-policy == 'historical-rollback' }}
           ENVIRONMENT: ${{ inputs.environment }}
           RUN_URL: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/approvals
         run: |
@@ -113,6 +156,21 @@ jobs:
             echo 'Configure required reviewers on the GitHub Environment; promotion stops before any change.' >&2
             exit 1
           fi
+
+      - name: Load EN-45 tools at the reusable workflow revision
+        id: tools
+        env:
+          # The pinned actionlint predates GitHub.com's reusable-workflow job identity fields.
+          TOOLS_SHA: ${{ fromJSON(toJSON(job)).workflow_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$TOOLS_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo 'Reusable workflow SHA is unavailable.' >&2; exit 1; }
+          directory="$(mktemp -d "$RUNNER_TEMP/en45.XXXXXXXX")"
+          for file in registry.py receipt.py; do
+            curl --fail --silent --show-error --retry 2 --max-time 30 \
+              "https://raw.githubusercontent.com/aardex/AardexActions/$TOOLS_SHA/oci-release/$file" --output "$directory/$file"
+          done
+          printf 'path=%s\nsha=%s\n' "$directory" "$TOOLS_SHA" >> "$GITHUB_OUTPUT"
 
       - name: Load Azure automation credential
         uses: 1password/load-secrets-action@581a835fb51b8e7ec56b71cf2ffddd7e68bb25e0 # v2
@@ -137,35 +195,49 @@ jobs:
           az acr login --name "${REGISTRY%%.*}" --only-show-errors
           az config set extension.use_dynamic_install=yes_without_prompt --only-show-errors > /dev/null
 
-      - name: Verify the published digest and its provenance label
+      - name: Verify the published digest and its source
         id: verify
         env:
-          IMAGE_REF: ${{ inputs.image-ref }}
+          TOOLS: ${{ steps.tools.outputs.path }}
+          REGISTRY: ${{ steps.ref.outputs.registry }}
+          IMAGE: ${{ steps.ref.outputs.repository }}
+          DIGEST: ${{ steps.ref.outputs.digest }}
+          POLICY: ${{ inputs.promotion-policy }}
           EXPECTED_SHA: ${{ inputs.expected-source-sha }}
           EXPECTED_SOURCE: ${{ github.server_url }}/${{ github.repository }}
         run: |
           set -euo pipefail
-          config="$(docker buildx imagetools inspect "$IMAGE_REF" --format '{{json .Image}}')" || {
-            echo "$IMAGE_REF is not available in the shared registry." >&2
-            exit 1
-          }
-          revision="$(jq -r '.config.Labels["org.opencontainers.image.revision"] // empty' <<<"$config")"
-          source="$(jq -r '.config.Labels["org.opencontainers.image.source"] // empty' <<<"$config")"
-          [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || { echo 'Image has no source revision label; publish it with oci-publish.' >&2; exit 1; }
-          [[ "$source" == "$EXPECTED_SOURCE" ]] || {
-            echo "Image was built from '${source:-unknown}', not $EXPECTED_SOURCE; refusing to promote another repository's image." >&2
-            exit 1
-          }
-          [[ -z "$EXPECTED_SHA" || "$revision" == "$EXPECTED_SHA" ]] || {
-            echo "Image revision $revision does not match expected source $EXPECTED_SHA." >&2
-            exit 1
-          }
-          echo "revision=$revision" >> "$GITHUB_OUTPUT"
-          echo "source=$source" >> "$GITHUB_OUTPUT"
+          artifact="$(python3 "$TOOLS/registry.py" inspect "$REGISTRY" "$IMAGE" "$DIGEST" "$EXPECTED_SOURCE" "$POLICY")"
+          {
+            echo "revision=$(jq -er .revision <<<"$artifact")"
+            echo "source=$(jq -er .source <<<"$artifact")"
+            echo "runtime-digest=$(jq -er .runtime_digest <<<"$artifact")"
+            echo "inspection=$artifact"
+          } >> "$GITHUB_OUTPUT"
+          if [[ "$POLICY" == strict ]]; then
+            python3 "$TOOLS/registry.py" verify-lock "$REGISTRY" "$IMAGE" "$DIGEST"
+          fi
+
+      - name: Verify trusted publication receipt
+        id: receipt
+        if: inputs.promotion-policy == 'strict'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TOOLS: ${{ steps.tools.outputs.path }}
+          INSPECTION: ${{ steps.verify.outputs.inspection }}
+          IMAGE_REF: ${{ inputs.image-ref }}
+          RECEIPT_LOCATOR: ${{ inputs.publication-receipt }}
+          EXPECTED_WORKFLOW: ${{ inputs.publication-workflow }}
+          PUBLISHER_SHA: ${{ steps.tools.outputs.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: python3 "$TOOLS/receipt.py" verify
 
       - name: Roll out the digest and wait for health
         id: rollout
+        if: success() && (inputs.promotion-policy != 'strict' || steps.receipt.outcome == 'success')
         env:
+          POLICY: ${{ inputs.promotion-policy }}
+          RECEIPT_OUTCOME: ${{ steps.receipt.outcome }}
           IMAGE_REF: ${{ inputs.image-ref }}
           REGISTRY: ${{ steps.ref.outputs.registry }}
           APPS: ${{ inputs.container-apps }}
@@ -174,6 +246,10 @@ jobs:
           WAIT_FOR_REPLICAS: ${{ inputs.wait-for-replicas }}
         run: |
           set -euo pipefail
+          if [[ "$POLICY" == strict && "$RECEIPT_OUTCOME" != success ]]; then
+            echo 'Strict promotion has no verified publication receipt.' >&2
+            exit 1
+          fi
           [[ -n "$RESOURCE_GROUP" ]] || { echo 'No resource group (input or AZ_RG).' >&2; exit 1; }
           results='[]'
           apps=()
@@ -249,6 +325,10 @@ jobs:
           DIGEST: ${{ steps.ref.outputs.digest }}
           REVISION: ${{ steps.verify.outputs.revision }}
           SOURCE: ${{ steps.verify.outputs.source }}
+          RUNTIME_DIGEST: ${{ steps.verify.outputs.runtime-digest }}
+          POLICY: ${{ inputs.promotion-policy }}
+          RECEIPT: ${{ inputs.publication-receipt }}
+          ROLLBACK_REASON: ${{ inputs.rollback-reason }}
           APPROVALS: ${{ steps.approval.outputs.approvals || '[]' }}
           APPS: ${{ steps.rollout.outputs.apps || '[]' }}
           OUTCOME: ${{ steps.rollout.outcome }}
@@ -257,10 +337,13 @@ jobs:
         run: |
           set -euo pipefail
           record="$(jq -cn --arg env "$ENVIRONMENT" --arg ref "$IMAGE_REF" --arg digest "$DIGEST" --arg rev "$REVISION" \
-            --arg source "$SOURCE" --argjson approvals "$APPROVALS" --argjson apps "$APPS" --arg outcome "$OUTCOME" \
+            --arg source "$SOURCE" --arg runtime "$RUNTIME_DIGEST" --arg policy "$POLICY" \
+            --arg receipt "$RECEIPT" --arg reason "$ROLLBACK_REASON" --argjson approvals "$APPROVALS" --argjson apps "$APPS" --arg outcome "$OUTCOME" \
             --arg run "$RUN" --arg actor "$ACTOR" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             '{schema:"aardex.oci-promotion/v1", environment:$env, image_ref:$ref, digest:$digest, source_sha:$rev,
-              source_repository:$source, outcome:$outcome, approvals:$approvals, triggered_by:$actor, run:$run,
+              source_repository:$source, runtime_digest:$runtime, promotion_policy:$policy,
+              publication_receipt:($receipt | select(length > 0) // null),
+              rollback_reason:($reason | select(length > 0) // null), outcome:$outcome, approvals:$approvals, triggered_by:$actor, run:$run,
               recorded_at:$at, apps:$apps}')"
           echo "record=$record" >> "$GITHUB_OUTPUT"
           printf '%s\n' "$record" > promotion-record.json
