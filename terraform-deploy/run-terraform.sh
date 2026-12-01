@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Terraform diagnostics may be sensitive; failed stages publish a bounded stderr excerpt.
+# Captured Terraform diagnostics stay on the runner; failed stages publish status metadata.
 case "${1:-}" in
   init)
     stage=init; output=init-result.txt

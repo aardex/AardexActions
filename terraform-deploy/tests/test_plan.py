@@ -258,7 +258,7 @@ esac
             self.assertIn('could not be summarized', self.summary.read_text())
             self.assertNotIn('SECRET', self.summary.read_text() + result.stdout + result.stderr)
 
-    def test_failure_diagnostics_expose_stderr_only_in_summary(self):
+    def test_failed_stages_expose_only_fixed_diagnostics(self):
         cases = [
             ('Terraform Init', 'init', {'STAGE_EXIT': '13'}, 13),
             ('Terraform Validate', 'validate', {'STAGE_EXIT': '13'}, 13),
@@ -274,34 +274,28 @@ esac
                 self.assertIn(f'Terraform {stage} failed', summary)
                 self.assertIn(f'exit status {status}', summary.lower())
                 self.assertIn(f'Terraform {stage} failed', result.stdout + result.stderr)
-                self.assertNotIn('SECRET', result.stdout + result.stderr)
-                self.assertNotIn('secret.example', result.stdout + result.stderr)
+                visible = summary + result.stdout + result.stderr
+                self.assertNotIn('SECRET', visible)
+                self.assertNotIn('secret.example', visible)
+                self.assertNotIn('plan diagnostic', visible)
+                self.assertNotIn('<details>', summary)
                 if stage == 'apply':
                     self.assertIn('partial', summary.lower())
                     self.assertIn('retry', summary.lower())
-                    self.assertNotIn('SECRET', summary)
-                    self.assertNotIn('<details>', summary)
-                else:
-                    self.assertIn('<details>', summary)
-                    self.assertIn('</details>', summary)
-                    if stage == 'plan':
-                        self.assertIn('plan diagnostic &lt;failure&gt; &amp; details', summary)
-                        self.assertNotIn('PLAN-SECRET', summary)
-                    else:
-                        self.assertIn('STDERR-SECRET', summary)
-                        self.assertNotIn(f'{stage}-SECRET', summary)
 
-    def test_failure_diagnostic_is_bounded_and_escaped(self):
+    def test_large_failure_diagnostic_stays_on_runner(self):
         fake = self.root / 'bin/terraform'
         fake.write_text("#!/usr/bin/env python3\nimport sys\nsys.stderr.write('old-marker' + '&' * 40000 + '</code><script>')\nsys.exit(23)\n")
         result = self.bash(run_block('Terraform Plan'))
         self.assertEqual(result.returncode, 23)
         summary = self.summary.read_text()
-        self.assertIn('truncated', summary.lower())
         self.assertNotIn('old-marker', summary)
-        self.assertIn('&lt;/code&gt;&lt;script&gt;', summary)
-        self.assertLess(len(summary.encode()), 200000)
-        self.assertNotIn('old-marker', result.stdout + result.stderr)
+        self.assertIn('Captured Terraform stderr', summary)
+        self.assertLess(len(summary.encode()), 1024)
+        visible = summary + result.stdout + result.stderr
+        self.assertNotIn('&lt;/code&gt;&lt;script&gt;', visible)
+        self.assertNotIn('</code><script>', visible)
+        self.assertNotIn('old-marker', visible)
 
     def test_stderr_unavailable_does_not_prevent_failure(self):
         result = self.bash(run_block('Terraform Plan'), PLAN_FAIL='1', RUNNER_TEMP=str(self.root / 'missing'))

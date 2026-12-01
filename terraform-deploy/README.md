@@ -37,7 +37,7 @@ GitHub limits a [step summary to 1 MiB](https://docs.github.com/en/actions/refer
 
 ### Apply results and diagnostics
 
-Both legacy and reviewed apply use the same summary renderer. After a successful or failed apply it reports the status, process exit code and available environment, checked-out commit and plan ID. The default `counts-only` mode also reports Terraform's resource counts when available; failures additionally publish a stderr excerpt as described below. `human-readable` additionally publishes an HTML-escaped excerpt of the last 180000 bytes of captured apply output in a collapsible section; long output is marked as truncated. Raw output is not uploaded as an artifact or stored in Blob. Summary rendering is best effort and never changes the Terraform exit status; if the apply never started or captured output is unavailable, no stale output is shown.
+Both legacy and reviewed apply report the status, process exit code and available environment, checked-out commit and plan ID. The default `counts-only` mode also reports Terraform's resource counts when available. After a successful apply, `human-readable` adds an HTML-escaped excerpt of the last 180000 bytes of captured output and marks truncation. Failed and cancelled applies publish status metadata only. Summary rendering is best effort and preserves the Terraform exit status. These behaviors require the updated renderer at the execution ref, including the nested saved-apply pin for delegated runs.
 
 **Human-readable apply output can contain secrets or other sensitive values Terraform and GitHub do not mask.** Enable it only when everyone who can view the workflow run is authorized to see that output, and apply the same access and retention review as for human-readable plans. Runner termination can prevent summary or cleanup steps from running. An apply failure can leave partial changes; inspect the target and state before any retry.
 
@@ -47,9 +47,11 @@ Blob storage is opt-in. It requires the independently provisioned private storag
 
 ### Failure diagnostics
 
-A failed init, validate, plan or apply produces a GitHub error annotation and job-summary entry with the stage, numeric exit status and stage-specific next steps. On failure, these stages also automatically publish a collapsible excerpt of Terraform's standard error in the job summary, limited to the last 32000 bytes and HTML-escaped. Standard output is not included in this excerpt. No input is required, including for legacy and reviewed apply in `counts-only` mode. The original exit status is preserved, including when summary generation fails. Empty or unavailable stderr, a failure preparing the capture, earlier setup failure or runner termination can leave no excerpt.
+A failed init, validate, plan or apply produces a GitHub error annotation and job-summary entry with the stage, numeric exit status and stage-specific next steps. When stderr capture is available, the updated renderer reports its byte count. Both captured streams stay in the private runner-local output file. The original exit status is preserved, including when summary generation fails.
 
-**Failure diagnostics can expose secrets and other sensitive data** to anyone who can view the workflow run. Terraform errors and provider messages can include values that Terraform does not identify as sensitive; truncation, HTML escaping and GitHub secret masking do not guarantee redaction. Treat the job summary as sensitive and review its access and retention. No full captured output, binary plan or JSON plan is uploaded as an artifact by this action. Temporary stderr is removed on normal exit; abrupt runner termination can leave local files on persistent runners.
+Terraform errors and provider messages can include unmarked credentials or infrastructure values. Previous renderer revisions published captured stderr into the job summary. Review the effective action and nested saved-apply pins before relying on the updated behavior. Temporary stderr is removed on normal exit. Abrupt runner termination can leave local files on persistent runners.
+
+The [diagnostics workflow](../.github/workflows/terraform-failure-diagnostics.yml) checks failure summaries with synthetic data, disposable files and a clean environment.
 
 An authorized operator can use the run link, selected revision, timestamp, environment, failing stage and exit status to investigate using the consumer's restricted telemetry and access procedures:
 

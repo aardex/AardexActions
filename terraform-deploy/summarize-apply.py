@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render bounded Terraform apply diagnostics without logging captured output."""
+"""Report Terraform apply status and opt-in successful apply output."""
 import html
 import os
 from pathlib import Path
@@ -29,14 +29,14 @@ def render():
     excerpt = None
     size = 0
     path = Path('apply-result.txt')
-    if exit_code != 'unavailable' and os.environ.get('APPLY_OUTPUT_READY') == 'true' and path.is_file():
+    if outcome == 'success' and exit_code == '0' and os.environ.get('APPLY_OUTPUT_READY') == 'true' and path.is_file():
         with path.open('rb') as stream:
             stream.seek(0, os.SEEK_END)
             size = stream.tell()
             stream.seek(max(0, size - MAX_BYTES))
             excerpt = stream.read(MAX_BYTES).decode('utf-8', errors='replace')
         excerpt = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', excerpt)
-    if outcome == 'success' and exit_code == '0' and excerpt is not None:
+    if excerpt is not None:
         counts = re.search(r'(?m)^Apply complete! Resources: ([0-9]{1,20}) added, '
                            r'([0-9]{1,20}) changed, ([0-9]{1,20}) destroyed\.[ \t]*$', excerpt)
         if counts:

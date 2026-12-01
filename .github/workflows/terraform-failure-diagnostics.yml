@@ -1,0 +1,23 @@
+name: Terraform failure diagnostics
+
+on:
+  pull_request:
+    paths: [terraform-deploy/**, terraform-apply-saved/**, .github/workflows/terraform-failure-diagnostics.yml]
+  push:
+    branches: [main]
+    paths: [terraform-deploy/**, terraform-apply-saved/**, .github/workflows/terraform-failure-diagnostics.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostics-fixtures:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Run isolated plan and apply diagnostics fixtures
+        working-directory: terraform-deploy/tests
+        run: env -i PATH="$PATH" python3 -m unittest test_plan.PlanTests test_apply_summary.ApplySummaryTests test_plan_store

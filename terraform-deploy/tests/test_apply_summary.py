@@ -53,10 +53,16 @@ class ApplySummaryTests(unittest.TestCase):
                 summary = self.render(APPLY_OUTCOME=outcome, APPLY_EXIT_CODE=exit_code)
                 self.assertEqual(summary.returncode, 0)
                 output = (self.root / 'summary').read_text()
-                for value in (outcome, exit_code, 'alpha', 'a' * 40, 'fixture/plan', 'synthetic-success',
-                              'synthetic-error &lt;bad&gt;&amp;'):
+                for value in (outcome, exit_code, 'alpha', 'a' * 40, 'fixture/plan'):
                     self.assertIn(value, output)
-                self.assertIn('<details>', output)
+                if outcome == 'success':
+                    self.assertIn('<details>', output)
+                    self.assertIn('synthetic-success', output)
+                    self.assertIn('synthetic-error &lt;bad&gt;&amp;', output)
+                else:
+                    self.assertNotIn('<details>', output)
+                    self.assertNotIn('synthetic-success', output)
+                    self.assertNotIn('synthetic-error', output)
                 self.assertNotIn('<bad>', output)
 
     def test_default_summary_does_not_disclose_captured_output(self):
@@ -73,8 +79,10 @@ class ApplySummaryTests(unittest.TestCase):
                            APPLY_SUMMARY_MODE='counts-only')
         self.assertEqual(result.returncode, 17)
         summary = (self.root / 'summary').read_text()
-        self.assertIn('Diagnostic truncated to the last 32000 bytes', summary)
-        self.assertIn('&lt;failure&gt;', summary)
+        # The stderr byte count is the only information from the capture.
+        self.assertIn('Captured Terraform stderr', summary)
+        self.assertIn('exit status 17', summary.lower())
+        self.assertNotIn('&lt;failure&gt;', summary)
         self.assertNotIn('discarded', summary)
         self.assertNotIn('synthetic-success', summary)
         self.assertNotIn('<failure>', summary)
@@ -83,7 +91,7 @@ class ApplySummaryTests(unittest.TestCase):
 
     def test_truncates_to_bounded_tail_and_escapes(self):
         (self.root / 'apply-result.txt').write_text('discarded-marker' + '&' * 200000 + '<actual-error>')
-        result = self.render(APPLY_OUTCOME='failure', APPLY_EXIT_CODE='1')
+        result = self.render(APPLY_OUTCOME='success', APPLY_EXIT_CODE='0')
         self.assertEqual(result.returncode, 0)
         summary = (self.root / 'summary').read_text()
         self.assertIn('Output truncated', summary)
