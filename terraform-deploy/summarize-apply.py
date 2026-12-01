@@ -46,7 +46,10 @@ def render():
 
     if mode == 'human-readable':
         if excerpt is None:
-            summary += '\nApply output unavailable.\n'
+            if outcome == 'failure' and exit_code != 'unavailable' and os.environ.get('APPLY_OUTPUT_READY') == 'true':
+                summary += '\nSee the failed Terraform step for any error details.\n'
+            else:
+                summary += '\nApply output unavailable.\n'
         else:
             if size > MAX_BYTES:
                 summary += f'\nOutput truncated to the last {MAX_BYTES} bytes.\n'
