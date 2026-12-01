@@ -142,15 +142,15 @@ esac
 
     def test_human_mode_oversized_or_failed_show_keeps_counts(self):
         self.write_plan([['update']])
-        marker = 'synthetic-over-limit-marker'
-        self.human_payload.write_text(marker.ljust(180001, 'x'))
+        self.human_payload.write_text('x' * 180001)
         result = self.bash('bash "$SUMMARY_SCRIPT"', PLAN_SUMMARY_MODE='human-readable',
                            SUMMARY_SCRIPT=str(ACTION / 'summarize-plan.sh'))
         self.assertEqual(result.returncode, 0)
         self.assertIn('| update | 1 |', self.summary.read_text())
-        self.assertIn('omitted: output exceeds 180000 bytes', self.summary.read_text())
-        self.assertNotIn('<details>', self.summary.read_text())
-        self.assertNotIn(marker, self.summary.read_text() + result.stdout + result.stderr)
+        self.assertIn('truncated', self.summary.read_text())
+        self.assertIn('<details>', self.summary.read_text())
+        self.assertIn('excerpt truncated at 180000 bytes', self.summary.read_text())
+        self.assertLess(self.summary.stat().st_size, 1048576)
         self.summary.unlink()
         self.human_payload.write_text('confidential but incomplete')
         result = self.bash('bash "$SUMMARY_SCRIPT"', PLAN_SUMMARY_MODE='human-readable', HUMAN_SHOW_EXIT='9',
@@ -162,7 +162,7 @@ esac
         self.assertNotIn('SHOW-SECRET', result.stdout + result.stderr + self.summary.read_text())
         self.assertEqual(list(self.root.glob('terraform-summary.*')), [])
 
-    def test_human_mode_oversized_sigpipe_publishes_no_excerpt(self):
+    def test_human_mode_truncation_tolerates_terraform_sigpipe(self):
         self.write_plan([])
         self.human_payload.write_text('x' * 180001)
         result = self.bash('bash "$SUMMARY_SCRIPT"', PLAN_SUMMARY_MODE='human-readable',
@@ -170,8 +170,8 @@ esac
                            SUMMARY_SCRIPT=str(ACTION / 'summarize-plan.sh'))
         self.assertEqual(result.returncode, 0)
         summary = self.summary.read_text()
-        self.assertNotIn('<details>', summary)
-        self.assertIn('omitted: output exceeds 180000 bytes', summary)
+        self.assertIn('<details>', summary)
+        self.assertIn('truncated at 180000 bytes', summary)
         self.assertLess(self.summary.stat().st_size, 1048576)
 
     def test_largest_allowed_escaped_output_fits_summary(self):
@@ -193,12 +193,22 @@ esac
         self.assertIn('counts-ready=true', outputs.read_text())
         self.assertIn('human-ready=true', outputs.read_text())
         outputs.unlink()
+
+    def test_truncated_review_allows_secure_publication(self):
+        self.write_plan([['update']])
+        plan = self.root / 'tfplan.tfplan'
+        plan.write_bytes(b'intact synthetic saved plan')
         self.human_payload.write_text('x' * 180001)
+        outputs = self.root / 'outputs'
         result = self.bash('bash "$SUMMARY_SCRIPT"', PLAN_SUMMARY_MODE='human-readable',
                            SUMMARY_SCRIPT=str(ACTION / 'summarize-plan.sh'), GITHUB_OUTPUT=str(outputs))
         self.assertEqual(result.returncode, 0)
-        self.assertIn('counts-ready=true', outputs.read_text())
-        self.assertNotIn('human-ready=true', outputs.read_text())
+        self.assertIn('excerpt truncated at 180000 bytes', self.summary.read_text())
+        ready = dict(line.split('=', 1) for line in outputs.read_text().splitlines())
+        review = self.bash(run_block('Check secure plan review summary'), SUMMARY_MODE='human-readable',
+                           COUNTS_READY=ready.get('counts-ready', ''), HUMAN_READY=ready.get('human-ready', ''))
+        self.assertEqual(review.returncode, 0, review.stderr)
+        self.assertEqual(plan.read_bytes(), b'intact synthetic saved plan')
 
     def test_failed_human_renderer_does_not_set_ready_flag(self):
         self.write_plan([])
