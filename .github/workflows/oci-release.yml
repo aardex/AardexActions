@@ -23,6 +23,14 @@ jobs:
         run: |
           python3 -m pip install -r release-management/requirements-ci.txt
           env -i PATH="$PATH" HOME="$RUNNER_TEMP" python3 -m unittest discover -s oci-release/tests -v
+      - name: Verify the hosted workflow identity and binary-safe GitHub client
+        env:
+          WORKFLOW_SHA: ${{ fromJSON(toJSON(job)).workflow_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ && "$WORKFLOW_SHA" == "$GITHUB_WORKFLOW_SHA" ]]
+          help="$(gh api --help)"
+          grep -Fq -- '--allow-escape-sequences' <<<"$help"
       - name: Validate reusable workflows and example with pinned actionlint
         env:
           ACTIONLINT_TEMP: ${{ runner.temp }}/oci-actionlint

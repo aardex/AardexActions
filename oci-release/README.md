@@ -30,8 +30,9 @@ An attested index points to one runnable `linux/amd64` manifest and the native B
   the exact values from a separate successful stage run. In both cases the promoter verifies the protected
   caller, run and attempt, same pinned publisher revision, native job identity, artifact metadata,
   runtime, attestations, scan policy and current root lock. Grant the caller `contents: read` and
-  `actions: read`. Keep the old reviewed pins together while promoting a staged artifact or re-qualify
-  the same root after repinning. A different workflow pin, missing evidence or a bare digest holds strict promotion.
+  `actions: read`. Complete outstanding promotions before changing the pinned revision. For an expired
+  receipt, an authorized rerun of the original stage reuses its root and issues a new receipt at the original pin.
+  A different workflow pin, missing evidence or a bare digest holds strict promotion.
 - Configure required reviewers and use `require-approval: true` wherever approval is required.
   The promoter checks ACA registry access before an update and waits for a provisioned, healthy revision.
   It records the previous and new image and revision, runtime digest, receipt and approvers.

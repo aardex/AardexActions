@@ -128,10 +128,12 @@ jobs:
             [[ "$RECEIPT" =~ ^[1-9][0-9]*/[1-9][0-9]*/[1-9][0-9]*$ ]] ||
               { echo 'Strict promotion requires a publication receipt locator.' >&2; exit 1; }
           elif [[ "$POLICY" == historical-rollback ]]; then
-            [[ -n "$EXPECTED_SHA" && "$ROLLBACK_REASON" =~ [^[:space:]] &&
-               "${#ROLLBACK_REASON}" -le 1000 ]] &&
-              grep -Fxq -- "$IMAGE_REF" <<<"$APPROVED_ROLLBACK_REFS" ||
-              { echo 'Historical rollback requires an approved exact digest, source SHA and reason.' >&2; exit 1; }
+            if [[ -z "$EXPECTED_SHA" || ! "$ROLLBACK_REASON" =~ [^[:space:]] ||
+                  "${#ROLLBACK_REASON}" -gt 1000 ]] ||
+               ! grep -Fxq -- "$IMAGE_REF" <<<"$APPROVED_ROLLBACK_REFS"; then
+              echo 'Historical rollback requires an approved exact digest, source SHA and reason.' >&2
+              exit 1
+            fi
           fi
           {
             echo "registry=$registry"

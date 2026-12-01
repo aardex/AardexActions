@@ -73,6 +73,9 @@ class GitHub:
 
     def get(self, path, pages=False):
         command = ["gh", "api", f"{self.base}/{path}"]
+        if path.endswith(("/logs", "/zip")):
+            # Raw bytes are captured for validation and never printed to the runner.
+            command.append("--allow-escape-sequences")
         if pages:
             command.extend(["--paginate", "--slurp"])
         return subprocess.run(command, capture_output=True, check=True, timeout=30).stdout
