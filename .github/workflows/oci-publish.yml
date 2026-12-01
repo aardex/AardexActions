@@ -393,7 +393,7 @@ jobs:
       - name: Scan the published runtime digest
         id: scan
         if: inputs.publication-policy == 'strict' || inputs.vulnerability-gate != 'off'
-        uses: aardex/AardexActions/trivy-scan@931b9d602da845c63ef64ec96bda70f3bf4231fd
+        uses: aardex/AardexActions/trivy-scan@ff818ae81811e9013df7f9001762720011b9e740
         with:
           scan-type: image
           image-ref: ${{ steps.result.outputs.runtime-ref }}
