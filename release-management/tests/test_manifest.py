@@ -140,17 +140,13 @@ class ManifestPublication(unittest.TestCase):
     def test_upload_and_digest_verification_before_publication_and_after(self):
         _, sha, p = self.prepare()
         original = self.api.request
-        events = []
         def request(path, method='GET', data=None, missing=False):
-            if path == '/releases/assets/10':
-                events.append('verify')
             if method == 'PATCH' and data == {'draft': False}:
-                self.assertEqual(['verify'], events)
-                events.append('publish')
+                self.assertEqual([True, True], self.api.asset_list_reads)
             return original(path, method, data, missing)
         with patch.object(self.api, 'request', side_effect=request):
             r.publish(self.api, p['number'])
-        self.assertEqual(['verify', 'publish', 'verify'], events)
+        self.assertEqual([True, True, False], self.api.asset_list_reads)
         document = json.loads(self.api.manifest_payload)
         self.assertEqual(sha, document['release']['sha'])
         self.assertNotIn('release-manifest.json', self.api.config.files)
