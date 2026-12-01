@@ -1,7 +1,16 @@
-name: Trivy filesystem scan
-description: Scan a checked-out repository for vulnerabilities, secrets and misconfiguration, and retain a private SARIF report
+name: Trivy filesystem or image scan
+description: Scan a checked-out repository or a registry image and retain SARIF
 
 inputs:
+  scan-type:
+    description: Scan a filesystem (fs) or registry image (image)
+    default: fs
+  image-ref:
+    description: Exact registry repository and manifest digest, required in image mode
+    default: ''
+  ignore-unfixed:
+    description: Whether image mode excludes vulnerabilities without a fix
+    default: 'false'
   scan-ref:
     description: Filesystem directory to scan
     required: false
@@ -39,6 +48,20 @@ inputs:
     required: false
     default: '7'
 
+outputs:
+  image-result:
+    description: Image scan result (passed, findings or error)
+    value: ${{ steps.image-evidence.outputs.result }}
+  image-policy:
+    description: JSON effective image scan policy and report SHA-256
+    value: ${{ steps.image-evidence.outputs.policy }}
+  report-artifact-id:
+    description: GitHub artifact ID for the retained image report
+    value: ${{ steps.image-upload.outputs.artifact-id }}
+  report-artifact-digest:
+    description: GitHub artifact digest for the retained image report
+    value: ${{ steps.image-upload.outputs.artifact-digest }}
+
 runs:
   using: composite
   steps:
@@ -46,12 +69,37 @@ runs:
       id: config
       shell: bash
       env:
+        SCAN_TYPE: ${{ inputs.scan-type }}
+        IMAGE_REF: ${{ inputs.image-ref }}
+        IGNORE_UNFIXED: ${{ inputs.ignore-unfixed }}
+        SEVERITY: ${{ inputs.severity }}
+        EXIT_CODE: ${{ inputs.exit-code }}
         CONFIG: ${{ inputs.config-file }}
         IGNORE: ${{ inputs.ignore-file }}
       run: |
         set -euo pipefail
         config=$(bash "$GITHUB_ACTION_PATH/../scripts/resolve_scan_config.sh" trivy-config "$CONFIG")
         ignore=$(bash "$GITHUB_ACTION_PATH/../scripts/resolve_scan_config.sh" trivy-ignore "$IGNORE")
+        case "$SCAN_TYPE" in
+          fs) report=trivy-results.sarif ;;
+          image)
+            [[ "$IMAGE_REF" =~ ^[a-z0-9][a-z0-9.:-]*/[a-z0-9]+([._/-][a-z0-9]+)*@sha256:[0-9a-f]{64}$ ]] ||
+              { echo '::error::image-ref must identify a registry image by digest.'; exit 1; }
+            [[ "$IGNORE_UNFIXED" =~ ^(true|false)$ && "$EXIT_CODE" =~ ^(0|1)$ &&
+               "$SEVERITY" =~ ^(UNKNOWN|LOW|MEDIUM|HIGH|CRITICAL)(,(UNKNOWN|LOW|MEDIUM|HIGH|CRITICAL))*$ ]] ||
+              { echo '::error::Invalid image scan policy.'; exit 1; }
+            if compgen -e TRIVY_ >/dev/null; then
+              echo '::error::Configure image scanning through action inputs and use Docker registry login.'
+              exit 1
+            fi
+            if [[ -n "$IGNORE" ]]; then
+              ruby "$GITHUB_ACTION_PATH/validate-image-ignore.rb" "$ignore"
+            fi
+            report="$(mktemp -d "$RUNNER_TEMP/trivy-image.XXXXXXXX")/trivy-results.sarif"
+            ;;
+          *) echo '::error::scan-type must be fs or image.'; exit 1 ;;
+        esac
+        echo "report=$report" >> "$GITHUB_OUTPUT"
         echo "config=$config" >> "$GITHUB_OUTPUT"
         echo "ignore=$ignore" >> "$GITHUB_OUTPUT"
 
@@ -59,27 +107,32 @@ runs:
       id: scan
       continue-on-error: true
       uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
+      env:
+        TRIVY_IMAGE_SRC: ${{ inputs.scan-type == 'image' && 'remote' || env.TRIVY_IMAGE_SRC }}
+        TRIVY_IGNORE_UNFIXED: ${{ inputs.scan-type == 'image' && inputs.ignore-unfixed || env.TRIVY_IGNORE_UNFIXED }}
       with:
         version: v0.70.0
-        scan-type: fs
+        scan-type: ${{ inputs.scan-type }}
+        image-ref: ${{ inputs.image-ref }}
+        ignore-unfixed: ${{ inputs.scan-type == 'image' && inputs.ignore-unfixed || '' }}
         scan-ref: ${{ inputs.scan-ref }}
-        scanners: ${{ inputs.scanners }}
+        scanners: ${{ inputs.scan-type == 'image' && 'vuln' || inputs.scanners }}
         severity: ${{ inputs.severity }}
         trivy-config: ${{ steps.config.outputs.config }}
         trivyignores: ${{ steps.config.outputs.ignore }}
-        skip-dirs: ${{ inputs.skip-dirs }}
+        skip-dirs: ${{ inputs.scan-type == 'fs' && inputs.skip-dirs || '' }}
         format: sarif
-        output: trivy-results.sarif
-        exit-code: ${{ inputs.exit-code }}
+        output: ${{ steps.config.outputs.report }}
+        exit-code: ${{ inputs.scan-type == 'image' && '0' || inputs.exit-code }}
         limit-severities-for-sarif: true
 
     - name: Summarize rule IDs and counts
-      if: ${{ !cancelled() && hashFiles('trivy-results.sarif') != '' }}
+      if: ${{ inputs.scan-type == 'fs' && !cancelled() && hashFiles('trivy-results.sarif') != '' }}
       shell: bash
       run: python3 "$GITHUB_ACTION_PATH/../scripts/sarif_summary.py" trivy-results.sarif Trivy
 
     - name: Keep report for review
-      if: ${{ !cancelled() && hashFiles('trivy-results.sarif') != '' }}
+      if: ${{ inputs.scan-type == 'fs' && !cancelled() && hashFiles('trivy-results.sarif') != '' }}
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: ${{ inputs.artifact-name }}
@@ -88,7 +141,7 @@ runs:
         if-no-files-found: error
 
     - name: Verify report and restore Trivy exit status
-      if: ${{ !cancelled() }}
+      if: ${{ inputs.scan-type == 'fs' && !cancelled() }}
       shell: bash
       env:
         SCAN_OUTCOME: ${{ steps.scan.outcome }}
@@ -96,3 +149,48 @@ runs:
         set -euo pipefail
         test -s trivy-results.sarif || { echo '::error::Trivy did not generate SARIF.'; exit 1; }
         [[ "$SCAN_OUTCOME" == success ]] || { echo '::error::Trivy failed; inspect scanner logs.'; exit 1; }
+
+    - name: Record image scan result and evidence
+      id: image-evidence
+      if: ${{ inputs.scan-type == 'image' && !cancelled() && steps.config.outcome == 'success' }}
+      shell: bash
+      env:
+        SCAN_OUTCOME: ${{ steps.scan.outcome }}
+        REPORT: ${{ steps.config.outputs.report }}
+        CONFIG: ${{ steps.config.outputs.config }}
+        IGNORE: ${{ steps.config.outputs.ignore }}
+        CONFIG_EXPLICIT: ${{ inputs.config-file != '' }}
+        IGNORE_EXPLICIT: ${{ inputs.ignore-file != '' }}
+        IMAGE_REF: ${{ inputs.image-ref }}
+        SEVERITY: ${{ inputs.severity }}
+        IGNORE_UNFIXED: ${{ inputs.ignore-unfixed }}
+        EXIT_CODE: ${{ inputs.exit-code }}
+      run: python3 "$GITHUB_ACTION_PATH/image-evidence.py"
+
+    - name: Keep the image report
+      id: image-upload
+      if: ${{ inputs.scan-type == 'image' && !cancelled() && steps.image-evidence.outputs.report != '' }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ steps.image-evidence.outputs.report }}
+        retention-days: ${{ inputs.retention-days }}
+        if-no-files-found: error
+
+    - name: Enforce image scan result
+      if: ${{ inputs.scan-type == 'image' && !cancelled() && steps.config.outcome == 'success' }}
+      shell: bash
+      env:
+        RESULT: ${{ steps.image-evidence.outputs.result }}
+        REPORT_ID: ${{ steps.image-upload.outputs.artifact-id }}
+        EXIT_CODE: ${{ inputs.exit-code }}
+      run: |
+        set -euo pipefail
+        [[ "$RESULT" == passed || "$RESULT" == findings ]] ||
+          { echo '::error::Trivy did not complete with valid SARIF.'; exit 1; }
+        [[ "$REPORT_ID" =~ ^[0-9]+$ ]] ||
+          { echo '::error::Image scan report was not retained.'; exit 1; }
+        if [[ "$EXIT_CODE" == 1 && "$RESULT" == findings ]]; then
+          echo '::error::Trivy found vulnerabilities at the selected severity.'
+          exit 1
+        fi

@@ -1,10 +1,10 @@
 name: OCI release CI
 on:
   pull_request:
-    paths: [.github/workflows/oci-*.yml, oci-release/**, release-management/manifest.py, release-management/release-manifest.schema.json]
+    paths: [.github/workflows/oci-*.yml, oci-release/**, trivy-scan/**, scripts/resolve_scan_config.sh, release-management/manifest.py, release-management/release-manifest.schema.json]
   push:
     branches: [main]
-    paths: [.github/workflows/oci-*.yml, oci-release/**, release-management/manifest.py, release-management/release-manifest.schema.json]
+    paths: [.github/workflows/oci-*.yml, oci-release/**, trivy-scan/**, scripts/resolve_scan_config.sh, release-management/manifest.py, release-management/release-manifest.schema.json]
   workflow_dispatch:
 permissions:
   contents: read
@@ -22,7 +22,8 @@ jobs:
       - name: Run workflow step and manifest compatibility tests
         run: |
           python3 -m pip install -r release-management/requirements-ci.txt
-          python3 -m unittest discover -s oci-release/tests -v
+          env -i PATH="$PATH" HOME="$RUNNER_TEMP" python3 -m unittest discover -s oci-release/tests -v
+          env -i PATH="$PATH" HOME="$RUNNER_TEMP" python3 -m unittest discover -s trivy-scan/tests -v
       - name: Validate reusable workflows and example with pinned actionlint
         env:
           ACTIONLINT_TEMP: ${{ runner.temp }}/oci-actionlint
