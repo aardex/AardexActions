@@ -977,7 +977,9 @@ class Configuration(unittest.TestCase):
                 request.assert_called_once()
 
     def test_fetch_credentials_are_not_command_arguments_or_persistent(self):
-        with patch.dict(os.environ, {'GITHUB_REPOSITORY': 'example/service', 'GH_TOKEN': 'fixture-secret-value'}):
+        fixture_env = {'GITHUB_REPOSITORY': 'example/service', 'GH_TOKEN': 'fixture-secret-value',
+                       'GIT_CONFIG_VALUE_0': 'fixture-parent-config'}
+        with patch.dict(os.environ, fixture_env, clear=True):
             api = r.GitHub()
             with patch.object(r, 'git', return_value='https://github.com/example/service.git'), \
                  patch.object(r.subprocess, 'run') as run:
@@ -986,7 +988,7 @@ class Configuration(unittest.TestCase):
             env = run.call_args.kwargs['env']
             self.assertNotIn('fixture-secret-value', ' '.join(args))
             self.assertEqual('http.https://github.com/.extraheader', env['GIT_CONFIG_KEY_0'])
-            self.assertNotIn('GIT_CONFIG_VALUE_0', os.environ)
+            self.assertEqual('fixture-parent-config', os.environ.get('GIT_CONFIG_VALUE_0'))
             self.assertEqual(subprocess.DEVNULL, run.call_args.kwargs['stderr'])
 
 
