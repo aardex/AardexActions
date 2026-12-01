@@ -107,11 +107,23 @@ jobs:
     environment: ${{ inputs.credential-environment }}
     timeout-minutes: 60
     outputs:
-      image-ref: ${{ (!inputs.require-immutable-lock || steps.lock.outputs.verified == 'true') && steps.result.outputs.image-ref || '' }}
-      digest: ${{ (!inputs.require-immutable-lock || steps.lock.outputs.verified == 'true') && steps.result.outputs.digest || '' }}
+      image-ref: >-
+        ${{ (!inputs.require-immutable-lock ||
+          (steps.lock.outputs.verified == 'true' &&
+           (inputs.vulnerability-gate != 'block' || steps.scan.outcome == 'success'))) &&
+          steps.result.outputs.image-ref || '' }}
+      digest: >-
+        ${{ (!inputs.require-immutable-lock ||
+          (steps.lock.outputs.verified == 'true' &&
+           (inputs.vulnerability-gate != 'block' || steps.scan.outcome == 'success'))) &&
+          steps.result.outputs.digest || '' }}
       tag: ${{ steps.plan.outputs.tag }}
       source-sha: ${{ steps.plan.outputs.sha }}
-      manifest-data: ${{ (!inputs.require-immutable-lock || steps.lock.outputs.verified == 'true') && steps.result.outputs.manifest-data || '' }}
+      manifest-data: >-
+        ${{ (!inputs.require-immutable-lock ||
+          (steps.lock.outputs.verified == 'true' &&
+           (inputs.vulnerability-gate != 'block' || steps.scan.outcome == 'success'))) &&
+          steps.result.outputs.manifest-data || '' }}
       immutable-lock-verified: ${{ steps.lock.outputs.verified || 'false' }}
     steps:
       - name: Validate inputs
@@ -270,6 +282,7 @@ jobs:
           fi
 
       - name: Scan the published digest
+        id: scan
         if: inputs.vulnerability-gate != 'off'
         uses: aquasecurity/trivy-action@0.35.0
         with:
@@ -290,6 +303,7 @@ jobs:
           LOCK_VERIFIED: ${{ steps.lock.outputs.verified || 'false' }}
           REQUIRE_IMMUTABLE_LOCK: ${{ inputs.require-immutable-lock }}
           GATE: ${{ inputs.vulnerability-gate }}
+          SCAN: ${{ steps.scan.outcome }}
         run: |
           {
             echo '## OCI publish once'
@@ -303,9 +317,12 @@ jobs:
             echo "| Delete/overwrite lock | \`$LOCKED\` |"
             echo "| Immutable lock verified | \`$LOCK_VERIFIED\` |"
             echo "| Vulnerability gate | \`$GATE\` |"
+            echo "| Vulnerability scan outcome | \`${SCAN:-missing}\` |"
             echo
             if [[ "$REQUIRE_IMMUTABLE_LOCK" == 'true' && "$LOCK_VERIFIED" != 'true' ]]; then
               echo 'The digest is held pending successful lock verification.'
+            elif [[ "$GATE" == 'block' && "$SCAN" != 'success' ]]; then
+              echo 'The digest is held pending a successful required vulnerability scan.'
             else
               echo 'Promote this exact reference; do not rebuild per environment.'
             fi

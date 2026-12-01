@@ -87,7 +87,9 @@ automation principal (`AZ_APPR`) is the only identity with `AcrPush`; runtime id
 - The delete/overwrite lock is best effort by default. Set `require-immutable-lock: true` to require both the ACR
   manifest update and readback for the exact published digest. Readback must explicitly allow reads and disallow writes
   and deletion. The job fails and withholds its image reference, digest and manifest data if either operation fails.
-  `immutable-lock-verified` is `true` only after successful readback. The lock applies to the manifest addressed by
+  With strict locking and `vulnerability-gate: block`, those outputs also require a successful scan. The summary
+  records the scan outcome and holds the digest if a required check is missing or unsuccessful.
+  `immutable-lock-verified` reports the lock readback independently of the scan result. The lock applies to the manifest addressed by
   digest. The tag is informational. This evidence does not establish pull access from a deployment environment.
 - `vulnerability-gate` defaults to `report` to keep current consumer behaviour; set `block` to enforce.
 - Container Apps only. Terraform-owned images (images set by `acr_docker_image` in workload Terraform) must first

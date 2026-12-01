@@ -258,7 +258,34 @@ sys.exit(97)
         lock_step = next(candidate for candidate in job['steps'] if candidate.get('id') == 'lock')
         self.assertEqual('${{ !inputs.require-immutable-lock }}', lock_step['continue-on-error'])
         for output in ('image-ref', 'digest', 'manifest-data'):
-            self.assertIn("!inputs.require-immutable-lock || steps.lock.outputs.verified == 'true'", job['outputs'][output])
+            expression = ' '.join(job['outputs'][output].split())
+            self.assertIn("!inputs.require-immutable-lock || (steps.lock.outputs.verified == 'true' && "
+                          "(inputs.vulnerability-gate != 'block' || steps.scan.outcome == 'success'))", expression)
+
+    def test_summary_recommends_promotion_only_after_required_checks(self):
+        cases = [
+            ('true', 'true', 'block', 'success', True),
+            ('true', 'true', 'block', 'failure', False),
+            ('true', 'true', 'block', '', False),
+            ('false', 'false', 'block', 'failure', False),
+            ('true', 'false', 'report', 'skipped', False),
+            ('true', 'true', 'report', 'failure', True),
+            ('false', 'false', 'off', 'skipped', True),
+        ]
+        for required, verified, gate, scan, promotable in cases:
+            with self.subTest(required=required, verified=verified, gate=gate, scan=scan):
+                summary = self.dir / 'summary'
+                summary.write_text('')
+                result = self.run_step(self.WF, 'Summarize', REF=REF, TAG='fixture-tag', SHA=SHA,
+                                       REUSED='false', LOCKED='success', LOCK_VERIFIED=verified,
+                                       REQUIRE_IMMUTABLE_LOCK=required, GATE=gate, SCAN=scan,
+                                       GITHUB_STEP_SUMMARY=str(summary))
+                self.assertEqual(0, result.returncode, result.stderr)
+                report = summary.read_text()
+                self.assertIn(f'| Immutable lock verified | `{verified}` |', report)
+                self.assertIn(f'| Vulnerability scan outcome | `{scan or "missing"}` |', report)
+                self.assertEqual(promotable, 'Promote this exact reference' in report)
+                self.assertEqual(not promotable, 'The digest is held' in report)
 
 
 class ManifestCompatibility(Step):
