@@ -6,7 +6,7 @@ same digest through Alpha, Beta and Prod → roll back to a retained digest**. T
 
 | Workflow | Does | Never does |
 | --- | --- | --- |
-| [`oci-publish.yml`](../.github/workflows/oci-publish.yml) | Builds one exact SHA, pushes `<registry>/<image>:<version>-<sha12>` to the shared registry, labels it with `org.opencontainers.image.revision/source`, locks the digest against delete/overwrite, optionally scans it, returns `image-ref` and EN-44 `manifest-data`. A rerun for the same SHA reuses the existing digest. | Deploy, push `latest`, inject environment configuration, rebuild an existing source |
+| [`oci-publish.yml`](../.github/workflows/oci-publish.yml) | Builds one exact SHA, pushes `<registry>/<image>:<version>-<sha12>` to the shared registry, labels it with `org.opencontainers.image.revision/source`, attempts a delete/overwrite lock with optional required verification, optionally scans the digest, returns `image-ref` and EN-44 `manifest-data`. A rerun for the same SHA reuses the existing digest. | Deploy, push `latest`, inject environment configuration, rebuild an existing source |
 | [`oci-promote-containerapp.yml`](../.github/workflows/oci-promote-containerapp.yml) | In one GitHub Environment: checks the reference is `shared-registry/repo@sha256:…`, the digest exists, was built from **the calling repository** (`org.opencontainers.image.source`) and carries a source revision (optionally an expected SHA), optionally proves the run was approved for that environment, updates each Container App, waits for a healthy revision, writes a promotion record (approvers, previous and new revision/image). | Build, accept tags, change registry/identity configuration, skip the environment's protection rules |
 
 ## Contracts
@@ -27,7 +27,8 @@ same digest through Alpha, Beta and Prod → roll back to a retained digest**. T
   health requirement. A stopped revision that never reports `Healthy` times out; trigger it or validate separately.
   This check is not an application-level API test.
 - **Rollback**: rerun promote with `image-ref` set to the previous shared-registry digest from the promotion record.
-  Published digests are locked and the shared registry has no untagged-manifest retention, so they stay available.
+  Confirm the previous digest remains available before rollout. Strict lock verification checks manifest attributes at
+  publication; use the approved registry access and retention controls to preserve rollback candidates.
   A caller that chains Alpha → Beta → Prod also re-promotes the lower environments when rolling Prod back; that is
   intended (Prod never runs a digest the lower environments do not). **First cutover only:** the previous image is
   an environment-registry tag without OCI labels, which promote rejects. Break-glass rollback is
@@ -83,7 +84,13 @@ automation principal (`AZ_APPR`) is the only identity with `AcrPush`; runtime id
 - `credential-environment`: `AZ_APPR` is environment-scoped in current consumers, so callers pass an environment
   (e.g. `alpha`); the publish job then appears as an `alpha` deployment. An empty value (no environment) has not
   been exercised yet.
-- The delete/overwrite lock is best effort; the summary shows whether it applied.
+- The delete/overwrite lock is best effort by default. Set `require-immutable-lock: true` to require both the ACR
+  manifest update and readback for the exact published digest. Readback must explicitly allow reads and disallow writes
+  and deletion. The job fails and withholds its image reference, digest and manifest data if either operation fails.
+  With strict locking and `vulnerability-gate: block`, those outputs also require a successful scan. The summary
+  records the scan outcome and holds the digest if a required check is missing or unsuccessful.
+  `immutable-lock-verified` reports the lock readback independently of the scan result. The lock applies to the manifest addressed by
+  digest. The tag is informational. This evidence does not establish pull access from a deployment environment.
 - `vulnerability-gate` defaults to `report` to keep current consumer behaviour; set `block` to enforce.
 - Container Apps only. Terraform-owned images (images set by `acr_docker_image` in workload Terraform) must first
   move image ownership to promotion — see the adoption PRs.

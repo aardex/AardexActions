@@ -184,6 +184,110 @@ class Publish(Step):
         self.assertNotEqual(0, self.published('c' * 40).returncode)
 
 
+    def lock(self, response='', *, required='true', update_status=0, show_status=0):
+        fake = self.dir / 'az'
+        fake.write_text("""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+with Path(os.environ['FAKE_CALLS']).open('a') as calls:
+    calls.write(json.dumps(args) + '\\n')
+if args[:3] == ['acr', 'repository', 'update']:
+    sys.exit(int(os.environ['FAKE_UPDATE_STATUS']))
+if args[:3] == ['acr', 'repository', 'show']:
+    print(os.environ['FAKE_RESPONSE'])
+    sys.exit(int(os.environ['FAKE_SHOW_STATUS']))
+sys.exit(97)
+""")
+        fake.chmod(0o755)
+        calls = self.dir / 'calls'
+        calls.write_text('')
+        self.output.write_text('')
+        result = self.run_step(self.WF, 'Protect the published digest from deletion and overwrite',
+                               REGISTRY=REGISTRY, IMAGE='mma-backend-api', DIGEST=DIGEST,
+                               REQUIRE_IMMUTABLE_LOCK=required, FAKE_CALLS=str(calls),
+                               FAKE_RESPONSE=response, FAKE_UPDATE_STATUS=str(update_status),
+                               FAKE_SHOW_STATUS=str(show_status))
+        return result, [json.loads(line) for line in calls.read_text().splitlines()]
+
+    def test_strict_acr_lock_verifies_the_same_digest_with_exact_attributes(self):
+        response = json.dumps({'digest': DIGEST, 'changeableAttributes': {
+            'readEnabled': True, 'writeEnabled': False, 'deleteEnabled': False}})
+        result, calls = self.lock(response)
+        self.assertEqual(0, result.returncode, result.stderr)
+        target = ['--name', 'acradxinframgmeun', '--image', f'mma-backend-api@{DIGEST}']
+        self.assertEqual([
+            ['acr', 'repository', 'update', *target,
+             '--delete-enabled', 'false', '--write-enabled', 'false', '--only-show-errors', '--output', 'none'],
+            ['acr', 'repository', 'show', *target, '--only-show-errors', '--output', 'json'],
+        ], calls)
+        self.assertEqual({'verified': 'true'}, self.outputs())
+
+    def test_strict_acr_lock_fails_closed_for_failed_or_unverified_operations(self):
+        locked = {'readEnabled': True, 'writeEnabled': False, 'deleteEnabled': False}
+        good = {'digest': DIGEST, 'changeableAttributes': locked}
+        failures = [
+            ('update failure', json.dumps(good), 1, 0),
+            ('show failure', json.dumps(good), 0, 1),
+            ('wrong digest', json.dumps({**good, 'digest': 'sha256:' + 'c' * 64}), 0, 0),
+            ('unreadable', json.dumps({**good, 'changeableAttributes': {**locked, 'readEnabled': False}}), 0, 0),
+            ('writeable', json.dumps({**good, 'changeableAttributes': {**locked, 'writeEnabled': True}}), 0, 0),
+            ('deleteable', json.dumps({**good, 'changeableAttributes': {**locked, 'deleteEnabled': True}}), 0, 0),
+            ('no attributes', json.dumps({'digest': DIGEST}), 0, 0),
+            ('malformed JSON', '{', 0, 0),
+            ('extra JSON document', json.dumps(good) + '\n' + json.dumps(good), 0, 0),
+        ]
+        for name, response, update, show in failures:
+            with self.subTest(name=name):
+                result, calls = self.lock(response, update_status=update, show_status=show)
+                self.assertNotEqual(0, result.returncode)
+                self.assertEqual(['update'] if update else ['update', 'show'], [call[2] for call in calls])
+                self.assertEqual({}, self.outputs())
+
+    def test_default_acr_lock_only_attempts_the_existing_update(self):
+        result, calls = self.lock(required='false')
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(['update'], [call[2] for call in calls])
+        self.assertEqual({}, self.outputs())
+        document = yaml.load((ROOT / '.github' / 'workflows' / self.WF).read_text(), Loader=yaml.BaseLoader)
+        workflow_call = document['on']['workflow_call']
+        self.assertEqual('false', workflow_call['inputs']['require-immutable-lock']['default'])
+        self.assertEqual('${{ jobs.publish.outputs.immutable-lock-verified }}',
+                         workflow_call['outputs']['immutable-lock-verified']['value'])
+        job = document['jobs']['publish']
+        lock_step = next(candidate for candidate in job['steps'] if candidate.get('id') == 'lock')
+        self.assertEqual('${{ !inputs.require-immutable-lock }}', lock_step['continue-on-error'])
+        for output in ('image-ref', 'digest', 'manifest-data'):
+            expression = ' '.join(job['outputs'][output].split())
+            self.assertIn("!inputs.require-immutable-lock || (steps.lock.outputs.verified == 'true' && "
+                          "(inputs.vulnerability-gate != 'block' || steps.scan.outcome == 'success'))", expression)
+
+    def test_summary_recommends_promotion_only_after_required_checks(self):
+        cases = [
+            ('true', 'true', 'block', 'success', True),
+            ('true', 'true', 'block', 'failure', False),
+            ('true', 'true', 'block', '', False),
+            ('false', 'false', 'block', 'failure', False),
+            ('true', 'false', 'report', 'skipped', False),
+            ('true', 'true', 'report', 'failure', True),
+            ('false', 'false', 'off', 'skipped', True),
+        ]
+        for required, verified, gate, scan, promotable in cases:
+            with self.subTest(required=required, verified=verified, gate=gate, scan=scan):
+                summary = self.dir / 'summary'
+                summary.write_text('')
+                result = self.run_step(self.WF, 'Summarize', REF=REF, TAG='fixture-tag', SHA=SHA,
+                                       REUSED='false', LOCKED='success', LOCK_VERIFIED=verified,
+                                       REQUIRE_IMMUTABLE_LOCK=required, GATE=gate, SCAN=scan,
+                                       GITHUB_STEP_SUMMARY=str(summary))
+                self.assertEqual(0, result.returncode, result.stderr)
+                report = summary.read_text()
+                self.assertIn(f'| Immutable lock verified | `{verified}` |', report)
+                self.assertIn(f'| Vulnerability scan outcome | `{scan or "missing"}` |', report)
+                self.assertEqual(promotable, 'Promote this exact reference' in report)
+                self.assertEqual(not promotable, 'The digest is held' in report)
+
+
 class ManifestCompatibility(Step):
     """The publish output must be accepted unchanged by the EN-44 release-management publisher."""
 
