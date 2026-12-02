@@ -110,6 +110,7 @@ runs:
       env:
         TRIVY_IMAGE_SRC: ${{ inputs.scan-type == 'image' && 'remote' || env.TRIVY_IMAGE_SRC }}
         TRIVY_IGNORE_UNFIXED: ${{ inputs.scan-type == 'image' && inputs.ignore-unfixed || env.TRIVY_IGNORE_UNFIXED }}
+        TRIVY_SEVERITY: ${{ inputs.scan-type == 'image' && inputs.severity || env.TRIVY_SEVERITY }}
       with:
         version: v0.70.0
         scan-type: ${{ inputs.scan-type }}
