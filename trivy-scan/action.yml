@@ -83,7 +83,7 @@ runs:
         case "$SCAN_TYPE" in
           fs) report=trivy-results.sarif ;;
           image)
-            [[ "$IMAGE_REF" =~ ^[a-z0-9][a-z0-9.:-]*/[a-z0-9]+([._/-][a-z0-9]+)*@sha256:[0-9a-f]{64}$ ]] ||
+            [[ "$IMAGE_REF" =~ ^[a-z0-9][a-z0-9.:-]*/[a-z0-9]+(([._]|__|-+|/)[a-z0-9]+)*@sha256:[0-9a-f]{64}$ ]] ||
               { echo '::error::image-ref must identify a registry image by digest.'; exit 1; }
             [[ "$IGNORE_UNFIXED" =~ ^(true|false)$ && "$EXIT_CODE" =~ ^(0|1)$ &&
                "$SEVERITY" =~ ^(UNKNOWN|LOW|MEDIUM|HIGH|CRITICAL)(,(UNKNOWN|LOW|MEDIUM|HIGH|CRITICAL))*$ ]] ||
