@@ -6,6 +6,8 @@ umask 077
 command=(terraform plan -destroy -input=false -no-color)
 if [[ -f "$DESTROY_FILES/terraform.tfvars" ]]; then
   command+=("-var-file=$DESTROY_FILES/terraform.tfvars")
+elif [[ -f terraform.tfvars ]]; then
+  command+=("-var-file=terraform.tfvars")
 fi
 
 if [[ -n "$PLAN_ARGS" ]]; then
