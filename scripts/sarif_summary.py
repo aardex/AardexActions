@@ -11,12 +11,16 @@ from collections import Counter
 from pathlib import Path
 
 
-def summarize(path: Path, label: str) -> str:
+def read_runs(path: Path) -> list:
     data = json.loads(path.read_text(encoding="utf-8"))
     if data.get("version") != "2.1.0" or not isinstance(data.get("runs"), list):
         raise ValueError("Expected a SARIF 2.1.0 document with a runs array")
+    return data["runs"]
+
+
+def summarize(path: Path, label: str) -> str:
     counts = Counter()
-    for run in data["runs"]:
+    for run in read_runs(path):
         for result in run.get("results", []):
             counts[result.get("ruleId") or "(unknown)"] += 1
     lines = [f"### {label}", "", f"**{sum(counts.values())} results** across {len(counts)} rules.", "",
