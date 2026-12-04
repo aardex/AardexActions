@@ -51,7 +51,7 @@ printf '::error::Terraform %s failed (exit status %d). %s See terraform-deploy R
 # A summary write failure must not replace the original Terraform exit status.
 if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
   { printf '### Terraform %s failed\n\nExit status %d. %s See terraform-deploy README: Failure diagnostics.\n' "$stage" "$status" "$advice" >> "$GITHUB_STEP_SUMMARY"; } 2>/dev/null || :
-  if [[ "$output_ready" == true && -n "$diagnostic_file" && -s "$diagnostic_file" ]]; then
+  if [[ "${TERRAFORM_PRIVATE_DIAGNOSTICS:-false}" != true && "$output_ready" == true && -n "$diagnostic_file" && -s "$diagnostic_file" ]]; then
     python3 "$(dirname "${BASH_SOURCE[0]}")/summarize-failure.py" "$diagnostic_file" 2>/dev/null || :
   fi
 fi
