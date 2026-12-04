@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Terraform diagnostics may be sensitive; failed stages publish a bounded stderr excerpt.
+# Publish a bounded stderr excerpt only when the caller opts in.
 case "${1:-}" in
   init)
     stage=init; output=init-result.txt
@@ -19,6 +19,8 @@ case "${1:-}" in
 esac
 shift
 umask 077
+# Keep Terraform trace output out of captures that feed workflow summaries.
+unset TF_LOG TF_LOG_CORE TF_LOG_PROVIDER TF_LOG_PATH
 # Replace any prior captured output so an existing file cannot retain permissive modes.
 output_ready=false
 diagnostic_file=''
@@ -53,6 +55,8 @@ if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
   { printf '### Terraform %s failed\n\nExit status %d. %s See terraform-deploy README: Failure diagnostics.\n' "$stage" "$status" "$advice" >> "$GITHUB_STEP_SUMMARY"; } 2>/dev/null || :
   if [[ "$output_ready" == true && -n "$diagnostic_file" && -s "$diagnostic_file" ]]; then
     python3 "$(dirname "${BASH_SOURCE[0]}")/summarize-failure.py" "$diagnostic_file" 2>/dev/null || :
+  elif [[ "${TERRAFORM_DIAGNOSTICS_MODE:-}" == human-readable ]]; then
+    { printf '\nTerraform error details unavailable.\n' >> "$GITHUB_STEP_SUMMARY"; } 2>/dev/null || :
   fi
 fi
 exit "$status"
