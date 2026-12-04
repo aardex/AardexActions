@@ -2,6 +2,7 @@
 """Deterministic release inputs. Trusted GitHub-only release engine; PR code is always data."""
 import argparse
 import base64
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ import urllib.request
 
 # Add only the pinned shared action directory, never the consumer checkout.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import assets
 import manifest
 import gates
 
@@ -179,16 +181,19 @@ class GitHub:
         payload = json.dumps(data).encode() if data is not None else None
         return self.json_request(url, method, payload, missing=missing)
 
-    def json_request(self, url, method, payload=None, missing=False, content_type='application/json'):
+    def json_request(self, url, method, payload=None, missing=False, content_type='application/json', size=None):
         # URLs are constructed by this engine; never use input/API upload_url.
-        require(url == self.root or url.startswith(self.root + '/') or bool(re.fullmatch(
+        require(url == self.root or url.startswith(self.root + '/') or (method == 'POST' and bool(re.fullmatch(
             re.escape(f'https://uploads.github.com/repos/{self.repo}/releases/') +
-            r'[1-9][0-9]*/assets\?name=release-manifest\.json', url)), 'Untrusted authenticated URL')
-        req = urllib.request.Request(url, data=payload, method=method, headers={
+            r'[1-9][0-9]*/assets\?name=' + assets.NAME, url))), 'Untrusted authenticated URL')
+        headers = {
             'Authorization': f'Bearer {self.token}', 'Accept': 'application/vnd.github+json',
             'X-GitHub-Api-Version': '2022-11-28',
             'Content-Type': content_type,
-        })
+        }
+        if size is not None:
+            headers['Content-Length'] = str(size)
+        req = urllib.request.Request(url, data=payload, method=method, headers=headers)
         try:
             with urllib.request.build_opener(NoRedirect()).open(req, timeout=60) as response:
                 body = response.read()
@@ -213,9 +218,14 @@ class GitHub:
         raise ValueError('GitHub pagination limit reached')
 
     def upload_manifest(self, release_id, payload):
+        return self.upload_asset(release_id, 'release-manifest.json', payload, len(payload),
+                                 content_type='application/json')
+
+    def upload_asset(self, release_id, name, payload, size, content_type='application/octet-stream'):
         require(type(release_id) is int and release_id > 0, 'Invalid draft release id')
-        url = f'https://uploads.github.com/repos/{self.repo}/releases/{release_id}/assets?name=release-manifest.json'
-        return self.json_request(url, 'POST', payload, content_type='application/json')
+        require(bool(re.fullmatch(assets.NAME, name)), 'Invalid release asset filename')
+        url = f'https://uploads.github.com/repos/{self.repo}/releases/{release_id}/assets?name={name}'
+        return self.json_request(url, 'POST', payload, content_type=content_type, size=size)
 
     def pr(self, number):
         return self.request(f'/pulls/{int(number)}')
@@ -470,10 +480,15 @@ def preflight(api, number):
 
 def publish(api, number):
     wanted, sha = preflight(api, number)
+    with ExitStack() as stack:
+        publish_release(api, number, wanted, sha, assets.stage(stack, sha))
+
+
+def publish_release(api, number, wanted, sha, attachments):
     v = wanted['metadata']['version']
     # Snapshot available evidence and validate before any publication mutation.
     evidence = gates.verify(api, wanted, api.config.gate_policy_sha, sys.modules[__name__])
-    document = manifest.generate(api, wanted, sha, gate_evidence=evidence)
+    document = manifest.generate(api, wanted, sha, gate_evidence=evidence, attachments=attachments)
     payload = json_text(document).encode('utf-8')
     require(gates.verify(api, wanted, api.config.gate_policy_sha, sys.modules[__name__]) == evidence,
             'Release gate evidence changed before tag creation')
@@ -493,7 +508,12 @@ def publish(api, number):
     require(type(release_id) is int and release_id > 0, 'Invalid draft release id')
     require(not api.pages(f'/releases/{release_id}/assets'), 'Draft already contains assets; refusing overwrite')
     asset = api.upload_manifest(release_id, payload)
-    manifest.verify_asset(api, release_id, payload, asset['id'])
+    uploaded = {
+        attachment.name: (api.upload_asset(release_id, attachment.name, attachment.stream, attachment.size)['id'],
+                          attachment.size, attachment.digest)
+        for attachment in attachments
+    }
+    manifest.verify_asset(api, release_id, payload, asset['id'], uploaded)
     source_tag = api.request(f'/git/ref/tags/{api.config.tag_prefix}{v}')
     require(source_tag['object']['type'] == 'commit' and source_tag['object']['sha'] == sha,
             'Draft release source tag mismatch; refusing publication')
@@ -510,7 +530,7 @@ def publish(api, number):
             and published.get('body') == body and tag['object']['type'] == 'commit'
             and tag['object']['sha'] == sha, 'Published release identity/source/notes mismatch')
     require(published['id'] == release_id, 'Published release id mismatch')
-    manifest.verify_asset(api, release_id, payload, asset['id'])
+    manifest.verify_asset(api, release_id, payload, asset['id'], uploaded)
     outputs(result='published', pr=number, sha=sha, version=v, tag=api.config.tag_prefix + v,
             release_url=published['html_url'], immutable='true')
     print(f'Published {published["html_url"]}: {sha} -> {api.config.tag_prefix}{v} -> immutable GitHub Release')
