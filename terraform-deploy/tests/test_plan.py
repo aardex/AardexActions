@@ -193,12 +193,22 @@ esac
         self.assertIn('counts-ready=true', outputs.read_text())
         self.assertIn('human-ready=true', outputs.read_text())
         outputs.unlink()
+
+    def test_truncated_review_allows_secure_publication(self):
+        self.write_plan([['update']])
+        plan = self.root / 'tfplan.tfplan'
+        plan.write_bytes(b'intact synthetic saved plan')
         self.human_payload.write_text('x' * 180001)
+        outputs = self.root / 'outputs'
         result = self.bash('bash "$SUMMARY_SCRIPT"', PLAN_SUMMARY_MODE='human-readable',
                            SUMMARY_SCRIPT=str(ACTION / 'summarize-plan.sh'), GITHUB_OUTPUT=str(outputs))
         self.assertEqual(result.returncode, 0)
-        self.assertIn('counts-ready=true', outputs.read_text())
-        self.assertIn('human-ready=true', outputs.read_text())
+        self.assertIn('excerpt truncated at 180000 bytes', self.summary.read_text())
+        ready = dict(line.split('=', 1) for line in outputs.read_text().splitlines())
+        review = self.bash(run_block('Check secure plan review summary'), SUMMARY_MODE='human-readable',
+                           COUNTS_READY=ready.get('counts-ready', ''), HUMAN_READY=ready.get('human-ready', ''))
+        self.assertEqual(review.returncode, 0, review.stderr)
+        self.assertEqual(plan.read_bytes(), b'intact synthetic saved plan')
 
     def test_failed_human_renderer_does_not_set_ready_flag(self):
         self.write_plan([])
@@ -399,7 +409,7 @@ esac
             step = MANIFEST.split(f'    - name: {name}\n', 1)[1].split('\n    - name:', 1)[0]
             self.assertIn("inputs.execution-mode != 'reviewed-apply'", step)
         self.assertIn("inputs.execution-mode == 'legacy' && steps.plan.outcome", MANIFEST)
-        self.assertIn('terraform-apply-saved@af5e84a40438273e9a71ac5ee49bec2f5de71c76', MANIFEST)
+        self.assertIn('terraform-apply-saved@61d6f843d3c6dda542260ab5301a98d5d7fa0d84', MANIFEST)
         self.assertIn('apply-summary-mode: ${{ inputs.apply-summary-mode }}', MANIFEST)
         self.assertIn('ref: ${{ steps.reviewed_plan.outputs.commit }}', MANIFEST)
         self.assertIn('plan-sha256: ${{ steps.reviewed_plan.outputs.sha256 }}', MANIFEST)
