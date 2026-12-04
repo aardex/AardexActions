@@ -2,6 +2,8 @@
 
 This composite action generates a saved **destroy plan** and optionally applies it. There is **no built-in manual approval**. See [deployment](../docs/deployment.md) and [configuration](../docs/configuration.md) for approval and plan-data boundaries.
 
+For new workflows, use [restricted destroy review](../terraform-deploy/README.md#restricted-destroy-review). Existing callers can migrate in a separate consumer PR while keeping their current artifact and apply behavior.
+
 | Input | Required | Default / behavior |
 | --- | --- | --- |
 | `azure-credentials` | Yes | Azure service-principal JSON (`clientId`, `clientSecret`, `tenantId`, `subscriptionId`) |

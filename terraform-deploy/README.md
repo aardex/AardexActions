@@ -4,7 +4,7 @@ This composite action supports legacy deploys and an opt-in reviewed plan/apply 
 
 | Input | Required | Default / behavior |
 | --- | --- | --- |
-| `execution-mode` | No | `legacy` (default), `reviewed-plan`, or `reviewed-apply` |
+| `execution-mode` | No | `legacy` (default), `reviewed-plan`, `reviewed-destroy-plan`, or `reviewed-apply` |
 | `azure-credentials` | Yes | Service-principal JSON with `clientId`, `clientSecret`, `tenantId`, `subscriptionId` |
 | `github-token` | Yes | Token with read access to referenced private GitHub modules |
 | `azure-subscription` | No | Overrides `subscriptionId` from credentials |
@@ -26,6 +26,16 @@ This composite action supports legacy deploys and an opt-in reviewed plan/apply 
 The unified action delegates reviewed apply to immutable `terraform-apply-saved` revisions. Legacy callers retain `af5e84a40438273e9a71ac5ee49bec2f5de71c76`, and OIDC callers use `8eb1a8868125b1872b5aa520dfed9424dab32322`. This preserves the existing Blob/claim contract without a second apply implementation. Maintain this pin when reviewing changes to the saved-apply implementation or the shared apply-summary renderer; both paths must use the same renderer revision. The plan outputs include `plan-id`, `plan-sha256`, `plan-commit`, `plan-workspace`, and `plan-root`; the job summary also identifies the Terraform version. During apply those values are derived from Blob metadata, displayed in the run summary and checked against the downloaded plan and actual execution context.
 
 Uses Terraform 1.13.3, runs `terraform init -upgrade -input=false`, `terraform validate -no-color`, then saves `tfplan.tfplan`. The binary plan and captured Terraform output (`init-result.txt`, `validate-result.txt`, `result.txt` and `apply-result.txt`) remain on the runner and are not uploaded by this action. `terraform show -json` is streamed directly into a filter. By default the job summary contains only fixed action categories and aggregate resource counts; replacements count once, separately from creates and deletes. The counts omit addresses, resource types, indices, values, outputs and variables. Unsupported action combinations, an invalid or missing plan, or a failed plan produce a generic unavailable message instead. The plan's exit status controls the step; apply runs only after a successful plan and preceding steps. The action no longer explicitly echoes plan arguments. Azure login and other consumer steps can still produce logs that require access controls and review. Do not put secrets or variable values in `plan-args`: GitHub Actions may expose step environment values; use the protected `tfvars-content` input instead.
+
+### Restricted destroy review
+
+For a destroy that requires human review, use two jobs or workflows with reviewed immutable action pins.
+
+1. In a plan-only job, call `terraform-deploy` with `execution-mode: reviewed-destroy-plan`, `auth-mode: oidc`, `plan-storage: azure-blob`, and the approved private storage account and containers. Keep `apply: 'false'` and `plan-summary-mode: counts-only`. Use a fixed destroy-only `plan-environment` such as `alpha-destroy`. The action plans with Terraform's native `-destroy` flag and publishes the saved binary to the existing private store. The summary contains action counts and plan identity. Raw diagnostics and Terraform output stay on the runner.
+2. An authorized reviewer retrieves that exact plan in an approved restricted session, verifies its SHA-256 against the plan run, and renders it with the same Terraform version using `terraform show -no-color`. Review the target, workspace and intended deletions. Keep the approved plan ID, checksum, revision and workspace together.
+3. Use a separate apply job under a GitHub Environment with required human reviewers and the approved ref restrictions. Check out the exact reviewed commit and call `terraform-apply-saved` directly in OIDC mode with the reviewed plan ID, independently copied SHA-256, commit, workspace, directory and the same fixed destroy namespace and storage. Keep `apply-summary-mode: counts-only`. The action claims the exact plan and invokes `terraform apply` on that binary. Configure separate planning, review and apply access using the existing [storage and apply contract](../terraform-apply-saved/README.md). Keep ordinary deploy jobs out of the destroy namespace.
+
+The indexed legacy consumer is [TerraformEnvironmentInfrastructure's manual destroy workflow](https://github.com/aardex/TerraformEnvironmentInfrastructure/blob/2b088641f703b86f1d824a3877a9581bfe2474f8/.github/workflows/destroy.yml#L51-L58). Its `tfdestroy` artifact is documented for operators. Migrate that consumer in a separate reviewed PR after OIDC, private storage and the protected apply environment are ready. Replace its single plan/apply dispatch with the two steps above and update its operator guide to use restricted review. Keep the existing action contract during migration.
 
 ### Optional human-readable plan and security
 
