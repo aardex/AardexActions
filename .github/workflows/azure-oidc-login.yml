@@ -1,10 +1,20 @@
 name: Azure OIDC login tests
 on:
   pull_request:
-    paths: [azure-oidc-login/**, .github/workflows/azure-oidc-login.yml]
+    paths:
+      - 'azure-oidc-login/**'
+      - 'terraform-apply-saved/**'
+      - 'terraform-deploy/run-terraform.sh'
+      - 'terraform-deploy/tests/**'
+      - '.github/workflows/azure-oidc-login.yml'
   push:
     branches: [main]
-    paths: [azure-oidc-login/**, .github/workflows/azure-oidc-login.yml]
+    paths:
+      - 'azure-oidc-login/**'
+      - 'terraform-apply-saved/**'
+      - 'terraform-deploy/run-terraform.sh'
+      - 'terraform-deploy/tests/**'
+      - '.github/workflows/azure-oidc-login.yml'
 permissions:
   contents: read
 jobs:
@@ -16,3 +26,6 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -m unittest discover -s azure-oidc-login/tests -v
+      - name: Terraform plan and reviewed apply regressions
+        working-directory: terraform-deploy/tests
+        run: python3 -m unittest test_plan.PlanTests test_plan_store test_apply_summary -v
