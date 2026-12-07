@@ -25,3 +25,17 @@ The action exports `ARM_*` credentials, installs Terraform 1.13.3, configures Gi
 ```
 
 Do not set `apply: 'true'` without consumer-owned approval and explicit target/plan verification. `@main` is mutable; use a reviewed ref where possible.
+
+## OIDC authentication
+
+Set `auth-mode: oidc`, `azure-client-id`, `azure-tenant-id` and `azure-subscription`. Grant `id-token: write` to the calling job. Create an empty `AZURE_CONFIG_DIR` under `RUNNER_TEMP` before calling the action, and remove it at job exit even if a step fails. Run the action in its own OIDC job. The default `auth-mode: legacy` retains the existing `azure-credentials` contract. OIDC mode rejects client-secret inputs and alternate inherited Azure credentials. Private module Git authentication is scoped to Terraform initialization.
+
+```yaml
+permissions:
+  contents: read
+  id-token: write
+```
+
+The shared [Azure OIDC login](../azure-oidc-login/README.md) authenticates Azure CLI and configures native OIDC for both Terraform providers. The AzureRM backend requires the matching Entra data-plane authentication and scoped Blob permissions. Protect the exact GitHub environment and review the resource scopes before dispatch.
+
+OIDC destroy reports the number of resource deletions. It invokes the Terraform binary directly, captures diagnostics without publishing them, and stores the plan, supplied variables and diagnostics in a private temporary directory removed at job completion. Legacy destroy retains its existing artifact behavior. Use the existing workflow approval before selecting `apply: true`.
