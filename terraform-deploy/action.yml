@@ -5,7 +5,7 @@ inputs:
   execution-mode:
     required: false
     default: 'legacy'
-    description: "legacy, reviewed-plan or reviewed-apply"
+    description: "legacy, reviewed-plan, reviewed-destroy-plan or reviewed-apply"
   auth-mode:
     required: false
     default: 'legacy'
@@ -98,6 +98,7 @@ runs:
       shell: bash
       env:
         EXECUTION_MODE: ${{ inputs.execution-mode }}
+        AUTH_MODE: ${{ inputs.auth-mode }}
         STORAGE_MODE: ${{ inputs.plan-storage }}
         APPLY_INPUT: ${{ inputs.apply }}
         SUMMARY_MODE: ${{ inputs.plan-summary-mode }}
@@ -116,13 +117,22 @@ runs:
             if [[ "$STORAGE_MODE" == azure-blob && "$APPLY_INPUT" == true ]]; then
               echo 'Secure storage requires apply=false; use reviewed-apply.' >&2; exit 1
             fi ;;
-          reviewed-plan)
-            [[ "$APPLY_INPUT" == false && "$STORAGE_MODE" == azure-blob && "$SUMMARY_MODE" == human-readable ]] || {
-              echo 'reviewed-plan requires apply=false, azure-blob storage and a human-readable summary.' >&2; exit 1;
+          reviewed-plan|reviewed-destroy-plan)
+            [[ "$APPLY_INPUT" == false && "$STORAGE_MODE" == azure-blob ]] || {
+              echo 'Reviewed planning requires apply=false and azure-blob storage.' >&2; exit 1;
             }
             [[ -n "$STORAGE_ACCOUNT" && -n "$PLAN_CONTAINER" && -n "$EVENT_CONTAINER" && -n "$PLAN_ENVIRONMENT" ]] || {
               echo 'Reviewed modes require a storage account and plan environment.' >&2; exit 1;
-            } ;;
+            }
+            if [[ "$EXECUTION_MODE" == reviewed-destroy-plan ]]; then
+              [[ "$AUTH_MODE" == oidc && "$SUMMARY_MODE" == counts-only ]] || {
+                echo 'reviewed-destroy-plan requires OIDC and a counts-only summary.' >&2; exit 1;
+              }
+            else
+              [[ "$SUMMARY_MODE" == human-readable ]] || {
+                echo 'reviewed-plan requires a human-readable summary.' >&2; exit 1;
+              }
+            fi ;;
           reviewed-apply)
             [[ "$APPLY_INPUT" == false ]] || { echo 'reviewed-apply requires apply=false.' >&2; exit 1; }
             [[ -n "$STORAGE_ACCOUNT" && -n "$PLAN_CONTAINER" && -n "$EVENT_CONTAINER" && -n "$PLAN_ENVIRONMENT" && -n "$PLAN_ID" ]] || {
@@ -241,6 +251,7 @@ runs:
       env:
         TERRAFORM_PRIVATE_DIAGNOSTICS: ${{ inputs.auth-mode == 'oidc' }}
         PLAN_ARGS: ${{ inputs.plan-args }}
+        EXECUTION_MODE: ${{ inputs.execution-mode }}
       run: |
         rm -f tfplan.tfplan result.txt
 
@@ -256,6 +267,9 @@ runs:
           CMD+=($PLAN_ARGS)
         fi
 
+        if [[ "$EXECUTION_MODE" == reviewed-destroy-plan ]]; then
+          CMD+=(-destroy -detailed-exitcode=false)
+        fi
         CMD+=(-out=tfplan.tfplan)
 
         bash "${{ github.action_path }}/run-terraform.sh" plan "${CMD[@]}"
