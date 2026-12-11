@@ -4,7 +4,7 @@ This composite action supports legacy deploys and an opt-in reviewed plan/apply 
 
 | Input | Required | Default / behavior |
 | --- | --- | --- |
-| `execution-mode` | No | `legacy` (default), `reviewed-plan`, or `reviewed-apply` |
+| `execution-mode` | No | `legacy` (default), `reviewed-plan`, `reviewed-destroy-plan`, or `reviewed-apply` |
 | `azure-credentials` | Yes | Service-principal JSON with `clientId`, `clientSecret`, `tenantId`, `subscriptionId` |
 | `github-token` | Yes | Token with read access to referenced private GitHub modules |
 | `azure-subscription` | No | Overrides `subscriptionId` from credentials |
@@ -23,9 +23,20 @@ This composite action supports legacy deploys and an opt-in reviewed plan/apply 
 
 `legacy` preserves existing plan and same-job optional apply behavior, including the existing Blob opt-in. `reviewed-plan` requires `apply: 'false'`, `plan-storage: azure-blob`, `plan-summary-mode: human-readable`, a storage account and environment; it never applies. `reviewed-apply` requires `apply: 'false'`, storage settings and the plan ID. It reads the commit, workspace, root, Terraform version and checksum from the stored metadata, checks out that commit, then delegates to the saved-plan action without generating a plan. `plan-storage` can be its default `none` or `azure-blob`. Unsupported or conflicting values fail before Azure login. The caller must supply the intended environment and Terraform directory independently, and must allow the action to check out the stored commit in the workspace.
 
-The [reviewed-apply step](action.yml) pins `terraform-apply-saved` to an immutable commit. It loads its Terraform scripts from that commit. Update the delegate to a reviewed revision containing the same diagnostics contract before relying on the new behavior in unified reviewed apply. The plan outputs include `plan-id`, `plan-sha256`, `plan-commit`, `plan-workspace`, and `plan-root`; the job summary also identifies the Terraform version. During apply those values are derived from Blob metadata, displayed in the run summary and checked against the downloaded plan and actual execution context.
+The unified action delegates reviewed apply to immutable `terraform-apply-saved` revisions. Legacy callers retain `af5e84a40438273e9a71ac5ee49bec2f5de71c76`, and OIDC callers use `8eb1a8868125b1872b5aa520dfed9424dab32322`. This preserves the existing Blob/claim contract without a second apply implementation. Maintain this pin when reviewing changes to the saved-apply implementation or the shared apply-summary renderer; both paths must use the same renderer revision. The plan outputs include `plan-id`, `plan-sha256`, `plan-commit`, `plan-workspace`, and `plan-root`; the job summary also identifies the Terraform version. During apply those values are derived from Blob metadata, displayed in the run summary and checked against the downloaded plan and actual execution context.
+After the diagnostics change integrates, repin both delegates to the reviewed commit containing the updated diagnostics behavior.
 
 Uses Terraform 1.13.3, runs `terraform init -upgrade -input=false`, `terraform validate -no-color`, then saves `tfplan.tfplan`. The binary plan and captured Terraform output (`init-result.txt`, `validate-result.txt`, `result.txt` and `apply-result.txt`) remain on the runner and are not uploaded by this action. `terraform show -json` is streamed directly into a filter. By default the job summary contains only fixed action categories and aggregate resource counts; replacements count once, separately from creates and deletes. The counts omit addresses, resource types, indices, values, outputs and variables. Unsupported action combinations, an invalid or missing plan, or a failed plan produce a generic unavailable message instead. The plan's exit status controls the step; apply runs only after a successful plan and preceding steps. The action no longer explicitly echoes plan arguments. Azure login and other consumer steps can still produce logs that require access controls and review. Do not put secrets or variable values in `plan-args`: GitHub Actions may expose step environment values; use the protected `tfvars-content` input instead.
+
+### Restricted destroy review
+
+For a destroy that requires human review, use two jobs or workflows with reviewed immutable action pins.
+
+1. In a plan-only job, call `terraform-deploy` with `execution-mode: reviewed-destroy-plan`, `auth-mode: oidc`, `plan-storage: azure-blob`, and the approved private storage account and containers. Keep `apply: 'false'` and `plan-summary-mode: counts-only`. Use a fixed destroy-only `plan-environment` such as `alpha-destroy`. The action plans with Terraform's native `-destroy` flag and publishes the saved binary to the existing private store. The summary contains action counts and plan identity. Raw diagnostics and Terraform output stay on the runner.
+2. An authorized reviewer retrieves that exact plan in an approved restricted session, verifies its SHA-256 against the plan run, and renders it with the same Terraform version using `terraform show -no-color`. Review the target, workspace and intended deletions. Keep the approved plan ID, checksum, revision and workspace together.
+3. Use a separate apply job under a GitHub Environment with required human reviewers and the approved ref restrictions. Check out the exact reviewed commit and call `terraform-apply-saved` directly in OIDC mode with the reviewed plan ID, independently copied SHA-256, commit, workspace, directory and the same fixed destroy namespace and storage. Keep `apply-summary-mode: counts-only`. The action claims the exact plan and invokes `terraform apply` on that binary. Configure separate planning, review and apply access using the existing [storage and apply contract](../terraform-apply-saved/README.md). Keep ordinary deploy jobs out of the destroy namespace.
+
+The indexed legacy consumer is [TerraformEnvironmentInfrastructure's manual destroy workflow](https://github.com/aardex/TerraformEnvironmentInfrastructure/blob/2b088641f703b86f1d824a3877a9581bfe2474f8/.github/workflows/destroy.yml#L51-L58). Its `tfdestroy` artifact is documented for operators. Migrate that consumer in a separate reviewed PR after OIDC, private storage and the protected apply environment are ready. Replace its single plan/apply dispatch with the two steps above and update its operator guide to use restricted review. Keep the existing action contract during migration.
 
 ### Optional human-readable plan and security
 
@@ -47,7 +58,7 @@ Blob storage is opt-in. It requires the independently provisioned private storag
 
 ### Failure diagnostics
 
-A failed init, validate, plan or apply produces a GitHub error annotation and job-summary entry with the stage, numeric exit status and stage-specific next steps. In `counts-only` or an unrecognized mode, the summary can also report the captured stderr byte count. `plan-summary-mode: human-readable` enables details for deployment init, validate and plan. `apply-summary-mode: human-readable` enables them for legacy apply and for saved-apply init and apply. These rules apply regardless of the authentication method.
+A failed init, validate, plan or apply produces a GitHub error annotation and job-summary entry with the stage, numeric exit status and stage-specific next steps. In `counts-only` or an unrecognized mode, the summary can also report the captured stderr byte count. `plan-summary-mode: human-readable` enables details for deployment init, validate and plan. `apply-summary-mode: human-readable` enables them for legacy apply and for saved-apply init and apply. For failed commands, OIDC keeps Terraform stderr on the runner. The failure summary reports the stage, exit status and next steps, including when human-readable mode was selected.
 
 Open the **Terraform error** section in the failing step's job summary. It shows up to the last 32,000 bytes of Terraform stderr as escaped text, with a truncation notice when needed. It preserves Terraform and provider error messages and source locations when present. The action suppresses Terraform CLI tracing. The excerpt excludes stdout, which can include plan data and machine-readable output. The original exit status is preserved even if rendering fails.
 
@@ -65,6 +76,8 @@ An authorized operator can use the run link, selected revision, timestamp, envir
 Use only telemetry the operator is authorized to access, such as restricted Azure Activity Logs, identity sign-in records, backend logs and runner-platform health where available. These sources may not capture the cause. The captured files are runner-local. Temporary stderr is removed on normal exit, and persistent runners require protection and cleanup. After a hosted job ends, plan on using the run summary and target-side evidence. If additional evidence is needed, arrange an owner-authorized, controlled reproduction appropriate to the failing stage and target. Reproducing an apply against a shared environment requires explicit authorization. Keep raw output, plans, variables and credentials out of logs, artifacts and tickets.
 
 ### Restricted detailed review
+
+To review the exact saved plan without exposing it to job-summary viewers, use `plan-storage: azure-blob`, `apply: 'false'` and `plan-summary-mode: counts-only` with approved private Blob storage. An authorized reviewer retrieves the plan from storage, checks its SHA-256 against the plan run and renders it locally in a restricted session. The `reviewed-plan` execution mode instead requires a human-readable job summary.
 
 In default mode this action does not publish a detailed plan. The optional human-readable summary shows the saved CI plan to run viewers, but is unsuitable when its contents require tighter access. Authorized maintainers can instead run a **new**, plan-only review in an approved, access-controlled workstation or environment: check out the same configuration revision, select the same backend/workspace and target, use the same Terraform version, variables and plan options, and run `terraform init` and `terraform plan -out=<private-path>` using the consumer's approved least-privilege credentials and state-locking controls. Inspect `terraform show <private-path>` only in that restricted session; do not upload or paste the binary, output or variables into broadly accessible logs, artifacts or tickets. Protect and remove local files per the consumer's policy. A new plan can differ from the CI plan because state, inputs, providers or remote resources may have changed; it is not approval of the exact saved CI plan. `apply: 'true'` immediately applies the same-job plan, so this procedure does not provide an intervening review of that exact plan.
 
@@ -87,3 +100,17 @@ For apply, a consumer may set `apply: 'true'` **only after** reviewing the targe
 ### Local validation
 
 Run the offline test command in [reviewed apply validation](../terraform-apply-saved/README.md#validation-and-outstanding-gates), plus `bash -n terraform-deploy/summarize-plan.sh` and `bash -n terraform-deploy/run-terraform.sh`. The unit tests use a fake Terraform executable and disposable temporary files, with no external service access. The offline command includes a local built-in `terraform_data` plan without a backend, cloud access or apply. A separate existing test also performs a real local apply, and is excluded from that command. The installed Terraform version may differ from the action's pinned version. These tests do not replace a consumer-owned nonproduction workflow smoke test.
+
+## OIDC authentication
+
+Set `auth-mode: oidc`, `azure-client-id`, `azure-tenant-id` and `azure-subscription`. Grant `id-token: write` to the calling job. Create an empty `AZURE_CONFIG_DIR` under `RUNNER_TEMP` before calling the action, and remove it at job exit even if a step fails. Run the action in its own OIDC job. The default `auth-mode: legacy` retains the existing `azure-credentials` contract. OIDC mode rejects client-secret inputs and alternate inherited Azure credentials. Private module Git authentication is scoped to Terraform initialization.
+
+```yaml
+permissions:
+  contents: read
+  id-token: write
+```
+
+The shared [Azure OIDC login](../azure-oidc-login/README.md) authenticates Azure CLI and configures native OIDC for both Terraform providers. The AzureRM backend requires the matching Entra data-plane authentication and scoped Blob permissions. Protect the exact GitHub environment and review the resource scopes before dispatch.
+
+`auth-mode` is independent of `execution-mode`. With OIDC selected, Terraform initializes and plans using native federation. The action signs in to Azure CLI after planning and before the first Blob operation. A reviewed apply signs in once before lookup, records the job and profile context, and passes it to the immutable saved-apply action with explicit session reuse. The delegated action checks that context and both identities before processing the reviewed plan. OIDC failure summaries report the stage and exit status while keeping captured diagnostics on the runner. Keep the existing review requirements, plan integrity checks and scoped plan/event storage.

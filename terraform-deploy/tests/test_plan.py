@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Local-only tests: fake Terraform executable, disposable temp directory, no network."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,8 +14,8 @@ ACTION = Path(__file__).resolve().parents[1]
 MANIFEST = (ACTION / 'action.yml').read_text()
 
 
-def run_block(name):
-    step = MANIFEST.split(f'    - name: {name}\n', 1)[1].split('\n    - name:', 1)[0]
+def run_block(name, manifest=MANIFEST):
+    step = manifest.split(f'    - name: {name}\n', 1)[1].split('\n    - name:', 1)[0]
     run = step.split('      run: ', 1)[1]
     if run.startswith('|\n'):
         return textwrap.dedent(run[2:]).replace('${{ github.action_path }}', '$ACTION_PATH').rstrip() + '\n'
@@ -404,6 +405,34 @@ esac
         self.assertIn('ref: ${{ steps.reviewed_plan.outputs.commit }}', MANIFEST)
         self.assertIn('plan-sha256: ${{ steps.reviewed_plan.outputs.sha256 }}', MANIFEST)
 
+    def test_reviewed_destroy_uses_private_plan_only_execution(self):
+        validate = run_block('Validate execution mode')
+        values = dict(EXECUTION_MODE='reviewed-destroy-plan', AUTH_MODE='oidc',
+                      STORAGE_MODE='azure-blob', APPLY_INPUT='false', SUMMARY_MODE='counts-only',
+                      STORAGE_ACCOUNT='fixtureaccount', PLAN_CONTAINER='tfplans',
+                      EVENT_CONTAINER='tfplan-events', PLAN_ENVIRONMENT='alpha-destroy')
+        self.assertEqual(self.bash(validate, **values).returncode, 0)
+        for field, invalid in [('AUTH_MODE', 'legacy'), ('STORAGE_MODE', 'none'),
+                               ('APPLY_INPUT', 'true'), ('SUMMARY_MODE', 'human-readable'),
+                               ('PLAN_ENVIRONMENT', '')]:
+            with self.subTest(field=field):
+                self.assertNotEqual(self.bash(validate, **{**values, field: invalid}).returncode, 0)
+
+        plan = run_block('Terraform Plan')
+        env = dict(EXECUTION_MODE='reviewed-destroy-plan', TERRAFORM_PRIVATE_DIAGNOSTICS='true')
+        failed = self.bash(plan, **env, PLAN_FAIL='1')
+        self.assertEqual(failed.returncode, 7)
+        self.assertNotIn('diagnostic <failure>', self.summary.read_text())
+        result = self.bash(plan, **env, PLAN_ARGS='-destroy=false -detailed-exitcode')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.calls.read_text().splitlines()[-1].endswith(
+            '-destroy -detailed-exitcode=false -out=tfplan.tfplan'))
+        self.write_plan([['delete']])
+        self.assertEqual(self.summarize().returncode, 0)
+        summary = self.summary.read_text()
+        self.assertIn('| delete | 1 |', summary)
+        self.assertNotIn('SECRET', summary)
+
     def test_plan_exit_stale_plan_and_apply_command(self):
         plan = run_block('Terraform Plan')
         apply = run_block('Terraform Apply (opt-in)')
@@ -521,8 +550,8 @@ resource "terraform_data" "private" { input = var.secret }
                        TF_IN_AUTOMATION='1', PLAN_ARGS='', PLAN_OUTCOME='success', ACTION_PATH=str(ACTION),
                        GITHUB_STEP_SUMMARY=str(root / 'summary'), RUNNER_TEMP=temp)
 
-            def run(command):
-                return subprocess.run(command, cwd=root, env=env, capture_output=True, text=True)
+            def run(command, **overrides):
+                return subprocess.run(command, cwd=root, env={**env, **overrides}, capture_output=True, text=True)
 
             init = run(['terraform', 'init', '-backend=false', '-get=false', '-input=false'])
             self.assertEqual(init.returncode, 0, init.stderr)
@@ -540,10 +569,40 @@ resource "terraform_data" "private" { input = var.secret }
             (root / 'summary').unlink()
             self.assertEqual(run(['bash', str(ACTION / 'summarize-plan.sh')]).returncode, 0)
             self.assertIn('| create | 0 |', (root / 'summary').read_text())
+            self.check_disposable_reviewed_destroy(root, run)
             (root / 'main.tf').write_text('this is invalid terraform\n')
             failed = run(['bash', '-e', '-o', 'pipefail', '-c', run_block('Terraform Plan')])
             self.assertNotEqual(failed.returncode, 0)
             self.assertFalse((root / 'tfplan.tfplan').exists())
+
+    def check_disposable_reviewed_destroy(self, root, run):
+        from test_plan_store import FakeBlobs, store_module
+
+        shell = ['bash', '-e', '-o', 'pipefail', '-c']
+        result = run([*shell, run_block('Terraform Plan')], EXECUTION_MODE='reviewed-destroy-plan',
+                     TERRAFORM_PRIVATE_DIAGNOSTICS='true', PLAN_ARGS='-destroy=false -detailed-exitcode')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = root / 'tfplan.tfplan'
+        checksum = hashlib.sha256(plan.read_bytes()).hexdigest()
+        (root / 'summary').unlink()
+        self.assertEqual(run(['bash', str(ACTION / 'summarize-plan.sh')]).returncode, 0)
+        self.assertIn('| delete | 1 |', (root / 'summary').read_text())
+        self.assertNotIn('terraform_data.example', (root / 'summary').read_text())
+        storage = FakeBlobs()
+        metadata = {'GITHUB_REPOSITORY': 'aardex/fixture', 'GITHUB_RUN_ID': '123', 'GITHUB_RUN_ATTEMPT': '1',
+                    'PLAN_ENVIRONMENT': 'alpha-destroy', 'PLAN_WORKSPACE': 'default', 'PLAN_ROOT': '.',
+                    'PLAN_COMMIT': 'a' * 40, 'PLAN_TERRAFORM_VERSION': '1.13.3', 'PLAN_SHA256': checksum,
+                    'PLAN_CONTAINER': 'tfplans', 'EVENT_CONTAINER': 'tfplan-events'}
+        plan_id, _ = store_module.publish(storage, metadata, plan)
+        _, downloaded, expiry = store_module.acquire(storage, {**metadata, 'PLAN_ID': plan_id}, root)
+        self.assertEqual(Path(downloaded).read_bytes(), plan.read_bytes())
+
+        saved = ACTION.parent / 'terraform-apply-saved'
+        apply = run_block('Apply reviewed plan', (saved / 'action.yml').read_text())
+        applied = run([*shell, apply], ACTION_PATH=str(saved), TERRAFORM_PRIVATE_DIAGNOSTICS='true',
+                      REVIEWED_PLAN_PATH=downloaded, EXPECTED_SHA256=checksum, PLAN_EXPIRES_AT=str(expiry))
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        self.assertEqual(json.loads((root / 'terraform.tfstate').read_text())['resources'], [])
 
 
 if __name__ == '__main__':
