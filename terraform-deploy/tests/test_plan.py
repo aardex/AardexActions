@@ -259,7 +259,7 @@ esac
             self.assertIn('could not be summarized', self.summary.read_text())
             self.assertNotIn('SECRET', self.summary.read_text() + result.stdout + result.stderr)
 
-    def test_failure_diagnostics_expose_stderr_only_in_summary(self):
+    def test_failed_stages_expose_only_fixed_diagnostics(self):
         cases = [
             ('Terraform Init', 'init', {'STAGE_EXIT': '13'}, 13),
             ('Terraform Validate', 'validate', {'STAGE_EXIT': '13'}, 13),
@@ -275,37 +275,64 @@ esac
                 self.assertIn(f'Terraform {stage} failed', summary)
                 self.assertIn(f'exit status {status}', summary.lower())
                 self.assertIn(f'Terraform {stage} failed', result.stdout + result.stderr)
-                self.assertNotIn('SECRET', result.stdout + result.stderr)
-                self.assertNotIn('secret.example', result.stdout + result.stderr)
+                visible = summary + result.stdout + result.stderr
+                self.assertNotIn('SECRET', visible)
+                self.assertNotIn('secret.example', visible)
+                self.assertNotIn('plan diagnostic', visible)
+                self.assertNotIn('<details>', summary)
                 if stage == 'apply':
                     self.assertIn('partial', summary.lower())
                     self.assertIn('retry', summary.lower())
-                    self.assertNotIn('SECRET', summary)
-                    self.assertNotIn('<details>', summary)
-                else:
-                    self.assertIn('<details>', summary)
-                    self.assertIn('</details>', summary)
-                    if stage == 'plan':
-                        self.assertIn('plan diagnostic &lt;failure&gt; &amp; details', summary)
-                        self.assertNotIn('PLAN-SECRET', summary)
-                    else:
-                        self.assertIn('STDERR-SECRET', summary)
-                        self.assertNotIn(f'{stage}-SECRET', summary)
 
-    def test_failure_diagnostic_is_bounded_and_escaped(self):
+    def test_large_failure_diagnostic_stays_on_runner(self):
         fake = self.root / 'bin/terraform'
         fake.write_text("#!/usr/bin/env python3\nimport sys\nsys.stderr.write('old-marker' + '&' * 40000 + '</code><script>')\nsys.exit(23)\n")
         result = self.bash(run_block('Terraform Plan'))
         self.assertEqual(result.returncode, 23)
         summary = self.summary.read_text()
-        self.assertIn('truncated', summary.lower())
         self.assertNotIn('old-marker', summary)
-        self.assertIn('&lt;/code&gt;&lt;script&gt;', summary)
-        self.assertLess(len(summary.encode()), 200000)
-        self.assertNotIn('old-marker', result.stdout + result.stderr)
+        self.assertIn('Captured Terraform stderr', summary)
+        self.assertLess(len(summary.encode()), 1024)
+        visible = summary + result.stdout + result.stderr
+        self.assertNotIn('&lt;/code&gt;&lt;script&gt;', visible)
+        self.assertNotIn('</code><script>', visible)
+        self.assertNotIn('old-marker', visible)
+
+    def test_human_readable_failure_keeps_provider_error_and_location(self):
+        fake = self.root / 'bin/terraform'
+        fake.write_text(
+            "#!/usr/bin/env python3\nimport sys\n"
+            "print('{\"type\":\"diagnostic\",\"value\":\"PRIVATE-JSON\"}')\n"
+            "sys.stderr.write('discarded-marker' + '&' * 33000 + '\\n'"
+            " + '\\x1b[31mError: 403 AuthorizationFailed <request>&\\x1b[0m\\n'"
+            " + '  on main.tf line 12, in resource azure_fixture:\\n'"
+            " + '    ::error::workflow-command-fixture\\n')\n"
+            "sys.exit(23)\n"
+        )
+        for name in ('Terraform Init', 'Terraform Validate', 'Terraform Plan', 'Terraform Apply (opt-in)'):
+            with self.subTest(step=name):
+                mode = 'apply-summary-mode' if name == 'Terraform Apply (opt-in)' else 'plan-summary-mode'
+                step = MANIFEST.split(f'    - name: {name}\n', 1)[1].split('\n    - name:', 1)[0]
+                self.assertIn('TERRAFORM_DIAGNOSTICS_MODE: ${{ inputs.' + mode + ' }}', step)
+                self.summary.unlink(missing_ok=True)
+                result = self.bash(run_block(name), TERRAFORM_DIAGNOSTICS_MODE='human-readable')
+                self.assertEqual(result.returncode, 23)
+                summary = self.summary.read_text()
+                self.assertIn('Error: 403 AuthorizationFailed &lt;request&gt;&amp;', summary)
+                self.assertIn('main.tf line 12', summary)
+                self.assertIn('truncated to the last 32000 bytes', summary)
+                self.assertIn('may contain sensitive data', summary)
+                self.assertLess(len(summary.encode()), 1024 * 1024)
+                self.assertNotIn('PRIVATE-JSON', summary + result.stdout + result.stderr)
+                self.assertNotIn('discarded-marker', summary)
+                self.assertNotIn('\x1b', summary)
+                self.assertNotIn('AuthorizationFailed', result.stdout + result.stderr)
+                self.assertNotIn('workflow-command-fixture', result.stdout + result.stderr)
+                self.assertEqual(list(self.root.glob('terraform-diagnostic.*')), [])
 
     def test_stderr_unavailable_does_not_prevent_failure(self):
-        result = self.bash(run_block('Terraform Plan'), PLAN_FAIL='1', RUNNER_TEMP=str(self.root / 'missing'))
+        result = self.bash(run_block('Terraform Plan'), PLAN_FAIL='1',
+                           TERRAFORM_DIAGNOSTICS_MODE='human-readable', RUNNER_TEMP=str(self.root / 'missing'))
         self.assertEqual(result.returncode, 7)
         self.assertIn('Terraform plan failed', self.summary.read_text())
         self.assertNotIn('<details>', self.summary.read_text())
@@ -428,32 +455,52 @@ esac
         # The same saved plan is passed to apply, and its output stays local.
         applied = self.bash(apply, APPLY_EXIT='4')
         self.assertEqual(applied.returncode, 4)
-        self.assertIn('apply -input=false -auto-approve tfplan.tfplan', self.calls.read_text())
+        self.assertIn('apply -input=false -no-color -json=false -auto-approve tfplan.tfplan', self.calls.read_text())
         self.assertNotIn('APPLY-SECRET', applied.stdout + applied.stderr)
         self.assertIn('APPLY-SECRET', (self.root / 'apply-result.txt').read_text())
 
 
 class LocalTerraformTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('terraform'), 'Terraform is not installed')
-    def test_real_failed_plan_reports_diagnostic(self):
+    def test_real_failed_plan_redacts_diagnostics(self):
         # Invalid local configuration; no providers, backend, credentials or apply.
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            (root / 'main.tf').write_text('this is invalid terraform\n')
+            marker = 'synthetic-private-diagnostic'
+            source = f'{marker}.tf'
+            (root / source).write_text('this is invalid terraform\n')
             (root / 'terraform.rc').write_text('disable_checkpoint = true\n')
-            env = {key: value for key, value in os.environ.items()
-                   if not key.startswith(('TF_', 'ARM_', 'AWS_', 'GOOGLE_'))}
-            env.update(HOME=temp, TF_CLI_CONFIG_FILE=str(root / 'terraform.rc'),
-                       TF_IN_AUTOMATION='1', PLAN_ARGS='', ACTION_PATH=str(ACTION),
+            env = dict(PATH=os.environ['PATH'], HOME=temp, TMPDIR=temp,
+                       TF_CLI_CONFIG_FILE=str(root / 'terraform.rc'), TF_IN_AUTOMATION='1',
+                       PLAN_ARGS='', ACTION_PATH=str(ACTION),
                        GITHUB_STEP_SUMMARY=str(root / 'summary'), RUNNER_TEMP=temp)
             result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', run_block('Terraform Plan')],
                                     cwd=root, env=env, capture_output=True, text=True)
-            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.returncode, 1)
             summary = (root / 'summary').read_text()
-            self.assertIn('<details>', summary)
-            self.assertIn('Error:', summary)
-            self.assertIn('main.tf', summary)
-            self.assertNotIn('Error:', result.stdout + result.stderr)
+            self.assertIn('### Terraform plan failed', summary)
+            self.assertIn('Exit status 1.', summary)
+            self.assertRegex(summary, r'Captured Terraform stderr \([1-9][0-9]* bytes\) stays on the runner\.')
+            self.assertIn('Terraform plan failed (exit status 1).', result.stdout)
+            local_diagnostics = (root / 'result.txt').read_text()
+            self.assertIn('Error:', local_diagnostics)
+            self.assertIn(source, local_diagnostics)
+            published = summary + result.stdout + result.stderr
+            for private in (marker, 'Error:', '<details>'):
+                self.assertNotIn(private, published)
+            (root / 'summary').unlink()
+            detailed = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', run_block('Terraform Plan')],
+                                      cwd=root, env={**env, 'TERRAFORM_DIAGNOSTICS_MODE': 'human-readable',
+                                                     'TF_LOG': 'TRACE', 'TF_LOG_CORE': 'TRACE',
+                                                     'TF_LOG_PROVIDER': 'TRACE', 'TF_LOG_PATH': str(root / 'trace')},
+                                      capture_output=True, text=True)
+            self.assertEqual(detailed.returncode, result.returncode)
+            summary = (root / 'summary').read_text()
+            self.assertIn('Error: Unsupported block type', summary)
+            self.assertIn(f'{source} line 1', summary)
+            self.assertNotIn('Error:', detailed.stdout + detailed.stderr)
+            self.assertNotIn('[TRACE]', summary + (root / 'result.txt').read_text())
+            self.assertFalse((root / 'trace').exists())
             self.assertFalse((root / 'tfplan.tfplan').exists())
             self.assertFalse((root / 'terraform.tfstate').exists())
 

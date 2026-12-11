@@ -44,11 +44,11 @@ inputs:
   plan-summary-mode:
     required: false
     default: 'counts-only'
-    description: "Plan summary: counts-only or human-readable (may expose sensitive data)"
+    description: "Plan and pre-plan diagnostics: counts-only or human-readable (may expose sensitive data)"
   apply-summary-mode:
     required: false
     default: 'counts-only'
-    description: "Apply summary: counts-only or human-readable (may expose sensitive data)"
+    description: "Apply summary and diagnostics: counts-only or human-readable (may expose sensitive data)"
   plan-storage:
     required: false
     default: 'none'
@@ -228,18 +228,20 @@ runs:
       shell: bash
       working-directory: ${{ inputs.directory }}
       env:
+        TERRAFORM_DIAGNOSTICS_MODE: ${{ inputs.plan-summary-mode }}
         TERRAFORM_PRIVATE_DIAGNOSTICS: ${{ inputs.auth-mode == 'oidc' }}
         AUTH_MODE: ${{ inputs.auth-mode }}
         PRIVATE_MODULES_GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
         bash "${{ github.action_path }}/../azure-oidc-login/with-terraform-git-auth.sh" \
-          bash "${{ github.action_path }}/run-terraform.sh" init terraform init -upgrade -input=false
+          bash "${{ github.action_path }}/run-terraform.sh" init terraform init -upgrade -input=false -no-color
 
     - name: Terraform Validate
       if: ${{ inputs.execution-mode != 'reviewed-apply' }}
       shell: bash
       working-directory: ${{ inputs.directory }}
       env:
+        TERRAFORM_DIAGNOSTICS_MODE: ${{ inputs.plan-summary-mode }}
         TERRAFORM_PRIVATE_DIAGNOSTICS: ${{ inputs.auth-mode == 'oidc' }}
       run: bash "${{ github.action_path }}/run-terraform.sh" validate terraform validate -no-color
 
@@ -251,6 +253,7 @@ runs:
       env:
         TERRAFORM_PRIVATE_DIAGNOSTICS: ${{ inputs.auth-mode == 'oidc' }}
         PLAN_ARGS: ${{ inputs.plan-args }}
+        TERRAFORM_DIAGNOSTICS_MODE: ${{ inputs.plan-summary-mode }}
         EXECUTION_MODE: ${{ inputs.execution-mode }}
       run: |
         rm -f tfplan.tfplan result.txt
@@ -367,7 +370,8 @@ runs:
       working-directory: ${{ inputs.directory }}
       env:
         TERRAFORM_PRIVATE_DIAGNOSTICS: ${{ inputs.auth-mode == 'oidc' }}
-      run: bash "${{ github.action_path }}/run-terraform.sh" apply terraform apply -input=false -auto-approve tfplan.tfplan
+        TERRAFORM_DIAGNOSTICS_MODE: ${{ inputs.apply-summary-mode }}
+      run: bash "${{ github.action_path }}/run-terraform.sh" apply terraform apply -input=false -no-color -json=false -auto-approve tfplan.tfplan
 
     - name: Summarize Terraform apply
       if: ${{ always() && steps.apply_plan.outcome != 'skipped' }}
