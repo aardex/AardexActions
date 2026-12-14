@@ -423,7 +423,7 @@ runs:
     # saved-apply action so it remains independent of the reviewed checkout.
     - name: Apply reviewed saved plan
       if: ${{ inputs.execution-mode == 'reviewed-apply' && inputs.auth-mode == 'legacy' }}
-      uses: aardex/AardexActions/terraform-apply-saved@6157723450d0adf52ea7710e4235c2d552ba05b8
+      uses: aardex/AardexActions/terraform-apply-saved@d0c20d15e770478582e1c51c6d74cdae9add7688
       with:
         azure-credentials: ${{ inputs.azure-credentials }}
         azure-subscription: ${{ inputs.azure-subscription }}
@@ -441,7 +441,7 @@ runs:
 
     - name: Apply reviewed saved plan with OIDC
       if: ${{ inputs.execution-mode == 'reviewed-apply' && inputs.auth-mode == 'oidc' }}
-      uses: aardex/AardexActions/terraform-apply-saved@6157723450d0adf52ea7710e4235c2d552ba05b8
+      uses: aardex/AardexActions/terraform-apply-saved@d0c20d15e770478582e1c51c6d74cdae9add7688
       with:
         auth-mode: oidc
         reuse-oidc-session: 'true'
