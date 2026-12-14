@@ -58,7 +58,7 @@ inputs:
   apply-summary-mode:
     required: false
     default: 'counts-only'
-    description: "Apply summary: counts-only or human-readable (may expose sensitive data)"
+    description: "Saved apply summary and diagnostics: counts-only or human-readable (may expose sensitive data)"
 
 runs:
   using: composite
@@ -128,6 +128,7 @@ runs:
         TERRAFORM_PRIVATE_DIAGNOSTICS: ${{ inputs.auth-mode == 'oidc' }}
         EXPECTED_COMMIT: ${{ inputs.plan-commit }}
         EXPECTED_WORKSPACE: ${{ inputs.plan-workspace }}
+        TERRAFORM_DIAGNOSTICS_MODE: ${{ inputs.apply-summary-mode }}
         AUTH_MODE: ${{ inputs.auth-mode }}
         PRIVATE_MODULES_GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
@@ -139,7 +140,7 @@ runs:
         [[ "$root" =~ ^[A-Za-z0-9_./-]{1,200}$ ]] || exit 1
         [[ "$actual_commit" == "$EXPECTED_COMMIT" ]] || { echo 'Checkout does not match the reviewed commit.' >&2; exit 1; }
         bash "${{ github.action_path }}/../azure-oidc-login/with-terraform-git-auth.sh" \
-          bash "${{ github.action_path }}/../terraform-deploy/run-terraform.sh" init terraform init -upgrade -input=false
+          bash "${{ github.action_path }}/../terraform-deploy/run-terraform.sh" init terraform init -upgrade -input=false -no-color
         terraform workspace select "$EXPECTED_WORKSPACE" > workspace-result.txt 2>&1 || { echo 'Terraform workspace selection failed.' >&2; exit 1; }
         actual_workspace=$(terraform workspace show 2>/dev/null) || exit 1
         [[ "$actual_workspace" == "$EXPECTED_WORKSPACE" ]] || exit 1
@@ -180,11 +181,12 @@ runs:
         REVIEWED_PLAN_PATH: ${{ steps.acquire.outputs.plan-path }}
         EXPECTED_SHA256: ${{ inputs.plan-sha256 }}
         PLAN_EXPIRES_AT: ${{ steps.acquire.outputs.expires-at }}
+        TERRAFORM_DIAGNOSTICS_MODE: ${{ inputs.apply-summary-mode }}
       run: |
         [[ "$PLAN_EXPIRES_AT" =~ ^[0-9]+$ ]] && (( $(date -u +%s) < PLAN_EXPIRES_AT )) || { echo 'Reviewed plan has expired.' >&2; exit 1; }
         actual_sha256=$(sha256sum "$REVIEWED_PLAN_PATH" | cut -d ' ' -f 1) || exit 1
         [[ "$actual_sha256" == "$EXPECTED_SHA256" ]] || { echo 'Reviewed plan checksum changed before apply.' >&2; exit 1; }
-        bash "${{ github.action_path }}/../terraform-deploy/run-terraform.sh" apply terraform apply -input=false -auto-approve "$REVIEWED_PLAN_PATH"
+        bash "${{ github.action_path }}/../terraform-deploy/run-terraform.sh" apply terraform apply -input=false -no-color -json=false -auto-approve "$REVIEWED_PLAN_PATH"
 
     - name: Record apply result
       if: ${{ always() && steps.acquire.outcome == 'success' }}
