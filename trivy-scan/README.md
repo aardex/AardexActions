@@ -35,13 +35,13 @@ Filesystem scans evaluate Terraform module sources that Trivy can download. To i
 ```yaml
 with:
   private-module-token: ${{ secrets.PAT_TOKEN }}
-  # Optional: defaults to https://github.com/aardex/TerraformModules.git (newline-separated list)
-  private-module-repositories: https://github.com/aardex/TerraformModules.git
+  # Optional: defaults to https://github.com/aardex/TerraformModules.git
+  private-module-repository: https://github.com/aardex/TerraformModules.git
   # Optional: fail when the token is empty (Dependabot runs warn and continue)
   require-private-modules: 'true'
 ```
 
-The action points the scan step's Git at a temporary global config. That config includes the caller's global Git config and adds a credential helper only for the listed repositories. The helper reads the token from the scan step's environment, so no file contains it. The action checks each repository with `git ls-remote` before scanning, fails if access is missing, and removes the config at the end of the job. Without a token, Git behaves as before. Image mode rejects the token.
+With a token, the action uses Git's documented environment configuration (`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_VALUE_<n>`) to give the scan step a credential helper scoped to that repository. The helper reads the token from the scan step's environment, so no file or step output contains it. The action checks the repository with `git ls-remote` before scanning and fails if access is missing. Without a token, nothing is configured: no file is written and Git keeps the caller's configuration. Image mode rejects the token.
 
 `require-private-modules: 'true'` fails the scan when the token is empty, except on runs authored by or triggered by `dependabot[bot]`. Dependabot only receives Dependabot secrets. In that case the scan still runs and blocks on everything it can resolve, but without private module internals, and the job summary records a warning.
 

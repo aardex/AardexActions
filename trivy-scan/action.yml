@@ -48,11 +48,11 @@ inputs:
     required: false
     default: '7'
   private-module-token:
-    description: Optional read token for private Terraform module repositories (fs mode; e.g. the existing PAT secret)
+    description: Optional read token for a private Terraform module repository (fs mode; e.g. the existing PAT secret)
     required: false
     default: ''
-  private-module-repositories:
-    description: Newline-separated https://github.com/<owner>/<repo>.git sources the token may read
+  private-module-repository:
+    description: https://github.com/<owner>/<repo>.git source the token may read
     required: false
     default: https://github.com/aardex/TerraformModules.git
   require-private-modules:
@@ -121,7 +121,7 @@ runs:
       env:
         SCAN_TYPE: ${{ inputs.scan-type }}
         TOKEN: ${{ inputs.private-module-token }}
-        REPOSITORIES: ${{ inputs.private-module-repositories }}
+        REPOSITORY: ${{ inputs.private-module-repository }}
         REQUIRED: ${{ inputs.require-private-modules }}
         PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         ACTOR: ${{ github.actor }}
@@ -131,16 +131,6 @@ runs:
         if [[ -n "$TOKEN" && "$SCAN_TYPE" != fs ]]; then
           echo '::error::private-module-token applies to filesystem scans only.'; exit 1
         fi
-        # The scan step always reads this file as its global Git config. It includes the
-        # caller's global config, so Git behaves as before when no token is supplied.
-        config=$(mktemp "$RUNNER_TEMP/trivy-gitconfig.XXXXXXXX")
-        if [[ -n "${GIT_CONFIG_GLOBAL:-}" ]]; then
-          printf '[include]\n\tpath = %s\n' "$GIT_CONFIG_GLOBAL" >> "$config"
-        else
-          printf '[include]\n\tpath = %s\n\tpath = %s\n' \
-            "${XDG_CONFIG_HOME:-$HOME/.config}/git/config" "$HOME/.gitconfig" >> "$config"
-        fi
-        echo "config=$config" >> "$GITHUB_OUTPUT"
         if [[ -z "$TOKEN" ]]; then
           [[ "$REQUIRED" == true ]] || exit 0
           if [[ "$PR_AUTHOR" == 'dependabot[bot]' || "$ACTOR" == 'dependabot[bot]' ]]; then
@@ -149,27 +139,33 @@ runs:
           fi
           echo '::error::private-module-token is required for this scan.'; exit 1
         fi
-        # The helper reads the token from the scan step environment; no file holds it.
-        printf '[credential "https://github.com"]\n\tuseHttpPath = true\n' >> "$config"
-        while read -r repository; do
-          [[ -n "$repository" ]] || continue
-          [[ "$repository" =~ ^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.git$ ]] ||
-            { echo '::error::private-module-repositories entries must be https://github.com/<owner>/<repo>.git.'; exit 1; }
-          # shellcheck disable=SC2016 # expanded by Git's credential helper, not here
-          printf '[credential "%s"]\n\thelper = "!f() { test \\"$1\\" = get || exit 0; echo username=x-access-token; echo password=$PRIVATE_MODULE_TOKEN; }; f"\n' \
-            "$repository" >> "$config"
-          GIT_CONFIG_GLOBAL="$config" PRIVATE_MODULE_TOKEN="$TOKEN" GIT_TERMINAL_PROMPT=0 \
-            git ls-remote --exit-code "$repository" HEAD >/dev/null ||
-            { echo "::error::Cannot read $repository with private-module-token."; exit 1; }
-        done <<< "$REPOSITORIES"
+        [[ "$REPOSITORY" =~ ^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.git$ ]] ||
+          { echo '::error::private-module-repository must be https://github.com/<owner>/<repo>.git.'; exit 1; }
+        # Git's documented environment configuration (GIT_CONFIG_COUNT/KEY/VALUE) scopes a
+        # credential helper to the repository. The helper reads the token from the scan step
+        # environment, so neither a file nor an output holds it. Without a token, nothing is set.
+        # shellcheck disable=SC2016 # expanded by Git's credential helper, not here
+        helper='!f() { test "$1" = get || exit 0; echo username=x-access-token; echo password=$PRIVATE_MODULE_TOKEN; }; f'
+        export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=credential.https://github.com.useHttpPath GIT_CONFIG_VALUE_0=true
+        export GIT_CONFIG_KEY_1="credential.$REPOSITORY.helper" GIT_CONFIG_VALUE_1="$helper"
+        PRIVATE_MODULE_TOKEN="$TOKEN" GIT_TERMINAL_PROMPT=0 git ls-remote --exit-code "$REPOSITORY" HEAD >/dev/null ||
+          { echo "::error::Cannot read $REPOSITORY with private-module-token."; exit 1; }
+        for name in GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GIT_CONFIG_KEY_1 GIT_CONFIG_VALUE_1; do
+          echo "$name=${!name}" >> "$GITHUB_OUTPUT"
+        done
 
     - name: Scan with Trivy
       id: scan
       continue-on-error: true
       uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
       env:
-        GIT_CONFIG_GLOBAL: ${{ steps.git.outputs.config }}
-        GIT_TERMINAL_PROMPT: '0'
+        # Empty unless a private module token is supplied; an empty GIT_CONFIG_COUNT is a no-op.
+        GIT_CONFIG_COUNT: ${{ steps.git.outputs.GIT_CONFIG_COUNT || env.GIT_CONFIG_COUNT }}
+        GIT_CONFIG_KEY_0: ${{ steps.git.outputs.GIT_CONFIG_KEY_0 || env.GIT_CONFIG_KEY_0 }}
+        GIT_CONFIG_VALUE_0: ${{ steps.git.outputs.GIT_CONFIG_VALUE_0 || env.GIT_CONFIG_VALUE_0 }}
+        GIT_CONFIG_KEY_1: ${{ steps.git.outputs.GIT_CONFIG_KEY_1 || env.GIT_CONFIG_KEY_1 }}
+        GIT_CONFIG_VALUE_1: ${{ steps.git.outputs.GIT_CONFIG_VALUE_1 || env.GIT_CONFIG_VALUE_1 }}
+        GIT_TERMINAL_PROMPT: ${{ inputs.private-module-token != '' && '0' || env.GIT_TERMINAL_PROMPT }}
         PRIVATE_MODULE_TOKEN: ${{ inputs.private-module-token }}
         TRIVY_IMAGE_SRC: ${{ inputs.scan-type == 'image' && 'remote' || env.TRIVY_IMAGE_SRC }}
         TRIVY_IGNORE_UNFIXED: ${{ inputs.scan-type == 'image' && inputs.ignore-unfixed || env.TRIVY_IGNORE_UNFIXED }}
@@ -252,10 +248,3 @@ runs:
           echo '::error::Trivy found vulnerabilities at the selected severity.'
           exit 1
         fi
-
-    - name: Remove private module Git configuration
-      if: ${{ always() && steps.git.outputs.config != '' }}
-      shell: bash
-      env:
-        CONFIG: ${{ steps.git.outputs.config }}
-      run: rm -f "$CONFIG"
