@@ -11,6 +11,7 @@ from unittest.mock import patch
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
+TOOLS = str(ROOT / 'oci-release')
 sys.path.insert(0, str(ROOT / 'release-management'))
 sys.path.insert(0, str(ROOT / 'release-management' / 'tests'))
 
@@ -52,9 +53,14 @@ class Step(unittest.TestCase):
 class Promote(Step):
     WF = 'oci-promote-containerapp.yml'
 
-    def validate(self, ref, sha=''):
+    def validate(self, ref, sha='', **overrides):
+        defaults = {
+            'POLICY': 'legacy', 'GITHUB_REF': 'refs/heads/main', 'DEFAULT_BRANCH': 'main',
+            'PROTECTED_REF': 'true', 'EXPECTED_IMAGE': 'mma-backend-api', 'RECEIPT': '',
+            'ROLLBACK_REASON': '', 'APPROVED_ROLLBACK_REFS': '',
+        }
         return self.run_step(self.WF, 'Validate the image reference', IMAGE_REF=ref,
-                             EXPECTED_REGISTRY=REGISTRY, EXPECTED_SHA=sha)
+                             EXPECTED_REGISTRY=REGISTRY, EXPECTED_SHA=sha, **{**defaults, **overrides})
 
     def test_only_shared_registry_digests_are_promotable(self):
         self.assertEqual(0, self.validate(REF).returncode)
@@ -84,18 +90,54 @@ class Promote(Step):
         self.assertEqual(0, self.approval([], required='false').returncode)
         self.assertEqual(0, self.approval([self.record(env='a"b')], environment='a"b').returncode)
 
-    def verify(self, labels, expected_sha=''):
-        self.fake('docker', json.dumps({'config': {'Labels': labels}}))
-        return self.run_step(self.WF, 'Verify the published digest and its provenance label',
-                             IMAGE_REF=REF, EXPECTED_SHA=expected_sha, EXPECTED_SOURCE=REPO_URL)
+    def test_strict_and_historical_promotion_gate(self):
+        self.assertNotEqual(0, self.validate(REF, POLICY='strict').returncode)
+        self.assertNotEqual(0, self.validate(REF, POLICY='strict', RECEIPT='8/1/11',
+                                             PROTECTED_REF='false').returncode)
+        self.assertEqual(0, self.validate(REF, POLICY='strict', RECEIPT='8/1/11').returncode)
+        self.assertNotEqual(0, self.validate(REF, SHA, POLICY='historical-rollback').returncode)
+        self.assertEqual(0, self.validate(REF, SHA, POLICY='historical-rollback',
+                                          ROLLBACK_REASON='Restore approved prior digest',
+                                          APPROVED_ROLLBACK_REFS=REF).returncode)
 
-    def test_digest_must_come_from_this_repository_and_expected_source(self):
-        good = {'org.opencontainers.image.revision': SHA, 'org.opencontainers.image.source': REPO_URL}
-        self.assertEqual(0, self.verify(good, expected_sha=SHA).returncode)
-        for labels, expected in [({}, ''), ({**good, 'org.opencontainers.image.source': 'https://github.com/aardex/AcquisitionComponent'}, ''),
-                                 (good, 'c' * 40)]:
-            with self.subTest(labels=labels, expected=expected):
-                self.assertNotEqual(0, self.verify(labels, expected_sha=expected).returncode)
+    def test_strict_verification_uses_receipt_then_live_root_lock(self):
+        artifact = json.dumps({'source': REPO_URL, 'revision': SHA, 'runtime_digest': DIGEST})
+        (self.dir / 'receipt.py').write_text(
+            f"import os\nif os.environ['RECEIPT_FAIL'] == 'true': raise SystemExit(4)\nprint({artifact!r})\n")
+        (self.dir / 'registry.py').write_text(
+            "import os, sys\nfrom pathlib import Path\n"
+            "assert sys.argv[1:] == ['verify-lock', os.environ['REGISTRY'], os.environ['IMAGE'], os.environ['DIGEST']]\n"
+            "Path('checked-lock').touch()\nraise SystemExit(int(os.environ['LOCK_STATUS']))\n")
+        values = dict(TOOLS=str(self.dir), POLICY='strict', REGISTRY=REGISTRY, IMAGE='mma-backend-api', DIGEST=DIGEST)
+        verify = 'Verify publication and source'
+        bad_receipt = self.run_step(self.WF, verify, **values, RECEIPT_FAIL='true', LOCK_STATUS='0')
+        self.assertEqual(4, bad_receipt.returncode)
+        self.assertFalse((self.dir / 'checked-lock').exists())
+        bad_lock = self.run_step(self.WF, verify, **values, RECEIPT_FAIL='false', LOCK_STATUS='5')
+        self.assertEqual(5, bad_lock.returncode)
+        self.assertEqual({}, self.outputs())
+        valid = self.run_step(self.WF, verify, **values, RECEIPT_FAIL='false', LOCK_STATUS='0')
+        self.assertEqual(0, valid.returncode, valid.stderr)
+        self.assertEqual({'revision': SHA, 'source': REPO_URL, 'runtime-digest': DIGEST}, self.outputs())
+        steps = next(iter(yaml.safe_load((ROOT / '.github' / 'workflows' / self.WF).read_text())['jobs'].values()))['steps']
+        i = next(i for i, step in enumerate(steps) if step.get('id') == 'verify')
+        self.assertNotIn('continue-on-error', steps[i])
+        self.assertEqual('rollout', steps[i + 1]['id'])
+        self.assertNotIn('if', steps[i + 1])  # GitHub's default success() condition applies.
+
+    def test_existing_modes_verify_the_configured_source(self):
+        artifact = json.dumps({'source': REPO_URL, 'revision': SHA, 'runtime_digest': DIGEST})
+        (self.dir / 'registry.py').write_text(
+            "import os, sys\n"
+            "keys = ('REGISTRY', 'IMAGE', 'DIGEST', 'EXPECTED_SOURCE', 'EXPECTED_SHA', 'POLICY')\n"
+            f"assert sys.argv[1:] == ['inspect'] + [os.environ[key] for key in keys]\nprint({artifact!r})\n")
+        for policy, expected in [('legacy', ''), ('historical-rollback', SHA)]:
+            with self.subTest(policy=policy):
+                result = self.run_step(self.WF, 'Verify publication and source', TOOLS=str(self.dir),
+                                       POLICY=policy, REGISTRY=REGISTRY, IMAGE='mma-backend-api', DIGEST=DIGEST,
+                                       EXPECTED_SOURCE=REPO_URL, EXPECTED_SHA=expected)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertEqual(SHA, self.outputs()['revision'])
 
     def rollout(self, health_sequence, fail_app='', wait='true'):
         # All Azure commands are replaced by a stateful local executable.
@@ -130,7 +172,7 @@ elif 'containers[0].image' in query: print(os.environ['IMAGE_REF'] if app in sta
         self.fake('sleep', '')
         return self.run_step(self.WF, 'Roll out the digest and wait for health', IMAGE_REF=REF,
                              REGISTRY=REGISTRY, APPS='app-a\napp-b', RESOURCE_GROUP='fixture', AZ_ENV='test',
-                             WAIT_FOR_REPLICAS=wait, FAKE_STATE=str(self.dir / 'state'), FAIL_APP=fail_app,
+                             WAIT_FOR_REPLICAS=wait, POLICY='legacy', FAKE_STATE=str(self.dir / 'state'), FAIL_APP=fail_app,
                              HEALTH_SEQUENCE=json.dumps(health_sequence))
 
     def test_partial_failure_preserves_previous_state_and_progress(self):
@@ -146,7 +188,8 @@ elif 'containers[0].image' in query: print(os.environ['IMAGE_REF'] if app in sta
         record = self.run_step(self.WF, 'Write the promotion record', ENVIRONMENT='test', IMAGE_REF=REF,
                                DIGEST=DIGEST, REVISION=SHA, SOURCE=REPO_URL, APPROVALS='[]',
                                APPS=json.dumps(apps), OUTCOME='failure', RUN='https://example.test/run',
-                               ACTOR='tester', GITHUB_STEP_SUMMARY=str(self.dir / 'summary'))
+                               ACTOR='tester', POLICY='legacy', RECEIPT='', ROLLBACK_REASON='',
+                               RUNTIME_DIGEST=DIGEST, GITHUB_STEP_SUMMARY=str(self.dir / 'summary'))
         self.assertEqual(0, record.returncode, record.stderr)
         self.assertEqual(apps, json.loads((self.dir / 'promotion-record.json').read_text())['apps'])
 
@@ -169,19 +212,193 @@ class Publish(Step):
     WF = 'oci-publish.yml'
 
     def test_nuget_token_cannot_be_a_build_argument(self):
-        base = dict(IMAGE='mma-backend-api', SOURCE_REF='', VERSION='', REGISTRY=REGISTRY, GATE='report')
+        base = dict(IMAGE='mma-backend-api', SOURCE_REF='', VERSION='', REGISTRY=REGISTRY, GATE='report', POLICY='legacy')
         self.assertEqual(0, self.run_step(self.WF, 'Validate inputs', BUILD_ARGS='A=1', **base).returncode)
         self.assertNotEqual(0, self.run_step(self.WF, 'Validate inputs', BUILD_ARGS='A=1\n NUGET_PAT=x', **base).returncode)
 
-    def published(self, revision):
-        self.fake('docker', json.dumps({'config': {'Labels': {'org.opencontainers.image.revision': revision}}}))
-        return self.run_step(self.WF, 'Resolve content-addressed reference', REGISTRY=REGISTRY,
-                             IMAGE='mma-backend-api', DIGEST=DIGEST, SHA=SHA)
+    def test_strict_checkout_rejects_outside_dockerfiles_and_exceptions(self):
+        env = {'PATH': os.environ['PATH'], 'HOME': str(self.dir), 'GIT_CONFIG_NOSYSTEM': '1'}
+        def git(*args):
+            return subprocess.check_output(['git', *args], cwd=self.dir, env=env, text=True).strip()
 
-    def test_reference_is_bound_to_the_built_source(self):
-        self.assertEqual(0, self.published(SHA).returncode)
+        git('init', '-q')
+        (self.dir / 'Dockerfile').write_text('FROM scratch')
+        (self.dir / 'ignore.yaml').write_text('vulnerabilities: []\n')
+        git('add', 'Dockerfile', 'ignore.yaml', 'output')
+        git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Fixture')
+        sha = git('rev-parse', 'HEAD')
+        env = {'VERSION': '', 'EXPECTED': sha, 'POLICY': 'strict', 'IMAGE': 'fixture',
+               'CONTEXT': '.', 'GITHUB_RUN_ATTEMPT': '1', 'TRIVY_IGNORE': ''}
+        outside = self.run_step(self.WF, 'Resolve exact source and unique tag', DOCKERFILE='../Dockerfile', **env)
+        self.assertNotEqual(0, outside.returncode)
+        self.assertEqual({}, self.outputs())
+        outside_exception = self.run_step(
+            self.WF, 'Resolve exact source and unique tag', DOCKERFILE='Dockerfile',
+            **{**env, 'TRIVY_IGNORE': '../ignore.yaml'})
+        self.assertNotEqual(0, outside_exception.returncode)
+        self.assertEqual({}, self.outputs())
+        local = self.run_step(self.WF, 'Resolve exact source and unique tag', DOCKERFILE='Dockerfile',
+                              **{**env, 'TRIVY_IGNORE': 'ignore.yaml'})
+        self.assertEqual(0, local.returncode, local.stderr)
+        self.assertEqual(env['EXPECTED'], self.outputs()['sha'])
+
+    def finalize(self, inspection, **overrides):
+        values = {
+            'TOOLS': TOOLS, 'IMAGE_REF': REF, 'INSPECTION': json.dumps(inspection),
+            'POLICY': 'legacy', 'LOCK_REQUIRED': 'false', 'LOCK_VERIFIED': '',
+            'GATE': 'report', 'SCAN_RESULT': 'findings', 'ARTIFACT_ID': '', 'ARTIFACT_DIGEST': '',
+        }
+        return self.run_step(self.WF, 'Finalize qualified publication', **{**values, **overrides})
+
+    def test_blocking_failure_withholds_outputs_independently_of_the_lock_flag(self):
+        artifact = {'digest': DIGEST, 'runtime_digest': DIGEST, 'revision': SHA, 'attestations': {}}
+        for lock in ['true', 'false']:
+            for scan in ['error', 'findings', '']:
+                with self.subTest(lock=lock, scan=scan):
+                    result = self.finalize(artifact, LOCK_REQUIRED=lock, LOCK_VERIFIED='true',
+                                           GATE='block', SCAN_RESULT=scan)
+                    self.assertNotEqual(0, result.returncode)
+                    self.assertEqual({}, self.outputs())
+        self.assertNotEqual(0, self.finalize(artifact, POLICY='strict', LOCK_VERIFIED='true',
+                                            SCAN_RESULT='passed').returncode)
+        self.assertEqual({}, self.outputs())
+        self.assertEqual(0, self.finalize(artifact, GATE='block', SCAN_RESULT='passed').returncode)
         self.assertEqual(REF, self.outputs()['image-ref'])
-        self.assertNotEqual(0, self.published('c' * 40).returncode)
+
+    def test_existing_tag_lookup_error_cannot_fall_through_to_build(self):
+        tool = self.dir / 'registry.py'
+        tool.write_text("raise SystemExit(4)\n")
+        result = self.run_step(self.WF, 'Reuse an image already published for this source',
+                               REGISTRY=REGISTRY, IMAGE='mma-backend-api', TAG='fixture', TOOLS=str(self.dir))
+        self.assertNotEqual(0, result.returncode)
+        self.assertEqual({}, self.outputs())
+        tool.write_text(f"print({DIGEST!r})\n")
+        result = self.run_step(self.WF, 'Reuse an image already published for this source',
+                               REGISTRY=REGISTRY, IMAGE='mma-backend-api', TAG='fixture', TOOLS=str(self.dir))
+        self.assertEqual(0, result.returncode)
+        self.assertEqual(DIGEST, self.outputs()['digest'])
+
+    def test_strict_resolves_the_pushed_root_without_a_second_tag_lookup(self):
+        tool = self.dir / 'registry.py'
+        tool.write_text(
+            "import sys\n"
+            f"assert sys.argv[1:] == ['inspect', {REGISTRY!r}, 'mma-backend-api', {DIGEST!r}, {REPO_URL!r}, {SHA!r}, 'strict']\n"
+            f"print({json.dumps({'runtime_digest': DIGEST})!r})\n")
+        result = self.run_step(self.WF, 'Resolve content-addressed reference', TOOLS=str(self.dir),
+                               POLICY='strict', REGISTRY=REGISTRY, IMAGE='mma-backend-api', TAG='fixture',
+                               DIGEST=DIGEST, EXPECTED_SOURCE=REPO_URL, SHA=SHA)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(REF, self.outputs()['image-ref'])
+
+    def lock(self, response='', *, required='true', update_status=0, show_status=0, policy='legacy'):
+        fake = self.dir / 'az'
+        fake.write_text("""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+with Path(os.environ['FAKE_CALLS']).open('a') as calls:
+    calls.write(json.dumps(args) + '\\n')
+if args[:3] == ['acr', 'repository', 'update']:
+    sys.exit(int(os.environ['FAKE_UPDATE_STATUS']))
+if args[:3] == ['acr', 'repository', 'show']:
+    print(os.environ['FAKE_RESPONSE'])
+    sys.exit(int(os.environ['FAKE_SHOW_STATUS']))
+sys.exit(97)
+""")
+        fake.chmod(0o755)
+        calls = self.dir / 'calls'
+        calls.write_text('')
+        self.output.write_text('')
+        result = self.run_step(self.WF, 'Protect the published digest from deletion and overwrite',
+                               REGISTRY=REGISTRY, IMAGE='mma-backend-api', DIGEST=DIGEST,
+                               REQUIRE_IMMUTABLE_LOCK=required, TOOLS=TOOLS, POLICY=policy, TAG='fixture', FAKE_CALLS=str(calls),
+                               FAKE_RESPONSE=response, FAKE_UPDATE_STATUS=str(update_status),
+                               FAKE_SHOW_STATUS=str(show_status))
+        return result, [json.loads(line) for line in calls.read_text().splitlines()]
+
+    def test_strict_acr_lock_verifies_the_same_digest_with_exact_attributes(self):
+        response = json.dumps({'digest': DIGEST, 'changeableAttributes': {
+            'readEnabled': True, 'writeEnabled': False, 'deleteEnabled': False}})
+        result, calls = self.lock(response)
+        self.assertEqual(0, result.returncode, result.stderr)
+        target = ['--name', 'acradxinframgmeun', '--image', f'mma-backend-api@{DIGEST}']
+        self.assertEqual([
+            ['acr', 'repository', 'update', *target,
+             '--delete-enabled', 'false', '--write-enabled', 'false', '--only-show-errors', '--output', 'none'],
+            ['acr', 'repository', 'show', *target, '--only-show-errors', '--output', 'json'],
+        ], calls)
+        self.assertEqual({'verified': 'true'}, self.outputs())
+
+    def test_strict_acr_lock_fails_closed_for_failed_or_unverified_operations(self):
+        locked = {'readEnabled': True, 'writeEnabled': False, 'deleteEnabled': False}
+        good = {'digest': DIGEST, 'changeableAttributes': locked}
+        failures = [
+            ('update failure', json.dumps(good), 1, 0),
+            ('show failure', json.dumps(good), 0, 1),
+            ('wrong digest', json.dumps({**good, 'digest': 'sha256:' + 'c' * 64}), 0, 0),
+            ('unreadable', json.dumps({**good, 'changeableAttributes': {**locked, 'readEnabled': False}}), 0, 0),
+            ('writeable', json.dumps({**good, 'changeableAttributes': {**locked, 'writeEnabled': True}}), 0, 0),
+            ('deleteable', json.dumps({**good, 'changeableAttributes': {**locked, 'deleteEnabled': True}}), 0, 0),
+            ('no attributes', json.dumps({'digest': DIGEST}), 0, 0),
+            ('malformed JSON', '{', 0, 0),
+            ('extra JSON document', json.dumps(good) + '\n' + json.dumps(good), 0, 0),
+        ]
+        for name, response, update, show in failures:
+            with self.subTest(name=name):
+                result, calls = self.lock(response, update_status=update, show_status=show)
+                self.assertNotEqual(0, result.returncode)
+                self.assertEqual(['update'] if update else ['update', 'show'], [call[2] for call in calls])
+                self.assertEqual({}, self.outputs())
+
+    def test_default_acr_lock_only_attempts_the_existing_update(self):
+        result, calls = self.lock(required='false')
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(['update'], [call[2] for call in calls])
+        self.assertEqual({}, self.outputs())
+        document = yaml.load((ROOT / '.github' / 'workflows' / self.WF).read_text(), Loader=yaml.BaseLoader)
+        workflow_call = document['on']['workflow_call']
+        self.assertEqual('false', workflow_call['inputs']['require-immutable-lock']['default'])
+        self.assertEqual('${{ jobs.publish.outputs.immutable-lock-verified }}',
+                         workflow_call['outputs']['immutable-lock-verified']['value'])
+        job = document['jobs']['publish']
+        lock_step = next(candidate for candidate in job['steps'] if candidate.get('id') == 'lock')
+        self.assertIn("!inputs.require-immutable-lock", lock_step['continue-on-error'])
+        for output in ('image-ref', 'digest', 'manifest-data', 'publication-receipt'):
+            self.assertIn("steps.qualified.outputs", job['outputs'][output])
+
+    def test_strict_policy_verifies_only_native_root_and_retry_tag(self):
+        response = json.dumps({'digest': DIGEST, 'changeableAttributes': {
+            'readEnabled': True, 'writeEnabled': False, 'deleteEnabled': False}})
+        result, calls = self.lock(response, policy='strict')
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual([f'mma-backend-api@{DIGEST}'] * 2 + ['mma-backend-api:fixture'] * 2,
+                         [call[call.index('--image') + 1] for call in calls])
+
+    def test_summary_recommends_promotion_only_after_required_checks(self):
+        cases = [
+            ('true', 'true', 'block', 'success', True),
+            ('true', 'true', 'block', 'failure', False),
+            ('true', 'true', 'block', '', False),
+            ('false', 'false', 'block', 'failure', False),
+            ('true', 'false', 'report', 'skipped', False),
+            ('true', 'true', 'report', 'failure', True),
+            ('false', 'false', 'off', 'skipped', True),
+        ]
+        for required, verified, gate, scan, promotable in cases:
+            with self.subTest(required=required, verified=verified, gate=gate, scan=scan):
+                summary = self.dir / 'summary'
+                summary.write_text('')
+                result = self.run_step(self.WF, 'Summarize', REF=REF, TAG='fixture-tag', SHA=SHA,
+                                       REUSED='false', LOCKED='success', LOCK_VERIFIED=verified,
+                                       QUALIFIED='success' if promotable else 'failure',
+                                       RECEIPT='', GATE=gate, SCAN=scan,
+                                       GITHUB_STEP_SUMMARY=str(summary))
+                self.assertEqual(0, result.returncode, result.stderr)
+                report = summary.read_text()
+                self.assertIn(f'| Immutable lock verified | `{verified}` |', report)
+                self.assertIn(f'| Vulnerability scan outcome | `{scan or "missing"}` |', report)
+                self.assertEqual(promotable, 'Promote this exact reference' in report)
+                self.assertEqual(not promotable, 'The digest is held' in report)
 
 
 class ManifestCompatibility(Step):
@@ -194,16 +411,21 @@ class ManifestCompatibility(Step):
         case.setUp()
         self.addCleanup(case.tearDown)
         wanted, sha, _ = case.prepare()
-        self.fake('docker', json.dumps({'config': {'Labels': {'org.opencontainers.image.revision': sha}}}))
-        result = self.run_step('oci-publish.yml', 'Resolve content-addressed reference', REGISTRY=REGISTRY,
-                               IMAGE='mma-backend-api', DIGEST=DIGEST, SHA=sha)
-        self.assertEqual(0, result.returncode, result.stderr)
-        data = self.outputs()['manifest-data']
-        with patch.dict(os.environ, RELEASE_MANIFEST_DATA=data):
-            document = m.generate(case.api, wanted, sha)
-        self.assertEqual(json.loads(data)['artifacts'], document['artifacts'])
-        self.assertEqual('missing', document['sbom']['state'])
-        self.assertEqual('missing', document['provenance']['state'])
+        import registry
+        for evidence in ({}, {registry.SPDX: f'https://{REGISTRY}/v2/image/blobs/{DIGEST}',
+                              registry.SLSA: f'https://{REGISTRY}/v2/image/blobs/sha256:' + 'c' * 64}):
+            artifact = {'digest': DIGEST, 'runtime_digest': DIGEST, 'revision': sha, 'attestations': evidence}
+            result = self.run_step('oci-publish.yml', 'Finalize qualified publication',
+                                   TOOLS=TOOLS, IMAGE_REF=REF, INSPECTION=json.dumps(artifact),
+                                   POLICY='legacy', LOCK_REQUIRED='false', LOCK_VERIFIED='',
+                                   GATE='off', SCAN_RESULT='', ARTIFACT_ID='', ARTIFACT_DIGEST='')
+            self.assertEqual(0, result.returncode, result.stderr)
+            data = self.outputs()['manifest-data']
+            with patch.dict(os.environ, RELEASE_MANIFEST_DATA=data):
+                document = m.generate(case.api, wanted, sha)
+            self.assertEqual(json.loads(data)['artifacts'], document['artifacts'])
+            for section in ('sbom', 'provenance'):
+                self.assertEqual('available' if evidence else 'missing', document[section]['state'])
 
 
 if __name__ == '__main__':

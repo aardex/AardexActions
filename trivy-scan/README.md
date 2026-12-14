@@ -1,4 +1,4 @@
-# Trivy filesystem scan
+# Trivy filesystem and image scan
 
 [Adoption guide for both scans, optional configuration and report interpretation](../docs/security-scans/README.md).
 
@@ -27,3 +27,26 @@ with:
 ```
 
 Both files are optional; a **specified but missing** file fails. Existing implicit Trivy config/ignore files are not opt-in overrides: pass their path explicitly to use them. `scan-ref`, `scanners`, `severity`, `skip-dirs`, `exit-code`, `artifact-name`, `retention-days` are optional inputs. CLI inputs override matching config values. No ignore file means **no suppressed findings**; never add a secret finding to an ignore file instead of handling the incident. Severity filtering may hide some secrets; review scanner behavior before treating this as exhaustive. `fs` does not inspect image layers; the existing `azure-container-app-deploy` action separately scans a published image.
+
+## Registry image scan
+
+Authenticate to the registry before calling the composite. Set `scan-type: image` and
+`image-ref: registry/repository@sha256:<manifest-digest>`. Image mode scans the
+remote image for vulnerabilities and uses the same pinned Trivy and SARIF upload.
+Set `severity` explicitly when adopting a release policy. Set `ignore-unfixed` to
+`true` only if that policy excludes unfixed vulnerabilities.
+
+Image mode accepts the same explicit config and ignore inputs. Use Docker login for
+registry authentication and action inputs for policy. Pre-existing `TRIVY_*`
+environment variables are rejected. For exceptions, use the existing Trivy YAML
+format with a specific vulnerability ID, literal paths, a reviewed rationale and
+`expired_at`. Use a source-relative YAML filename without whitespace, commas or glob characters.
+The runner's yq v4 reads the explicit exception file. Trivy applies the scope and expiry.
+EN-45 strict policy permits the explicit ignore file and uses the generated empty config.
+
+`image-result` is `passed`, `findings` or `error`. Both findings and clean scans
+retain SARIF. `exit-code: '0'` reports findings and `'1'` blocks them. Scanner
+errors, an unexpected target, missing or invalid SARIF, and failed retention fail
+the action with either setting. `image-policy` records the effective inputs and
+report digest. `report-artifact-id` and `report-artifact-digest` identify the
+archived report. Filesystem inputs, defaults, and report paths are unchanged.

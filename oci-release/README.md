@@ -1,95 +1,139 @@
-# OCI release: build once, promote by digest (EN-45 / INFRA-396)
+# OCI release (EN-45 / INFRA-396)
 
-Two reusable workflows turn a container release into: **build once → publish an immutable digest → promote that
-same digest through Alpha, Beta and Prod → roll back to a retained digest**. They complement the
-[release-management](../release-management/README.md) source release (EN-41/43/44); they add no new policy engine.
+Use [OCI publish](../.github/workflows/oci-publish.yml) to stage one root digest for an exact source SHA.
+Complete any product-specific checks against that staged artifact, then use
+[OCI promote](../.github/workflows/oci-promote-containerapp.yml) to deploy that same root to each approved
+environment. The root is the release, deployment and rollback identity. A single manifest is its own runtime.
+An attested index points to one runnable `linux/amd64` manifest and the native BuildKit evidence.
 
-| Workflow | Does | Never does |
+## New consumers
+
+- Set `publication-policy: strict` on a protected default-branch push or manual run. The default private runner
+  group `aardex` is required. Set image name, Dockerfile, build context and an optional release version.
+  Strict inputs use repository-relative paths and a tracked Dockerfile. Existing consumers using non-secret
+  build arguments can keep their legacy policy during migration. Strict builds currently accept no build arguments.
+  Supplying `NUGET_PAT` mounts it as `nuget_pat` during restore.
+- The publisher generates SPDX and unsigned SLSA v1 in minimal mode, scans the exact remote runtime digest
+  with blocking Trivy HIGH/CRITICAL including unfixed findings, and verifies native ACR root and unique-tag
+  protections. Use `trivy-ignore-file` for tracked, explicitly reviewed and expiring YAML exceptions. See the
+  [Trivy contract](../trivy-scan/README.md) for rule, exact path, review statement and expiry.
+- The publisher serializes attempts for the same image within the caller repository. Use a single authorized
+  publisher for each ACR repository. A registry-authorized manifest miss permits building. A present tag is
+  reused only after checks succeed. An auth or registry error or an incompatible existing artifact holds
+  publication. Never rebuild a held digest or reassign its release tag.
+- Pass `image-ref` and `publication-receipt` to promotion. The runtime digest stays in the evidence.
+  Source releases can use `manifest-data` and `source-sha`. The receipt and SARIF stay in GitHub Actions for up to 30 days, subject
+  to repository retention. The summary records the receipt locator for another run. Lock failure, scanner
+  failure or blocking findings withhold qualification. `immutable-lock-verified` is independent lock evidence.
+- Set `promotion-policy: strict` and `expected-image-name`. In the same run, use `needs: publish` and pass
+  the two outputs directly. For a separate run, pass the values from the stage summary and set the checked-in
+  `publication-workflow` to the reviewed stage file. The promoter verifies GitHub's run, exact revision of the
+  shared publisher, receipt and scan artifact identity, scan policy and current root lock. It takes the
+  runtime and attestation results from the qualified receipt. Grant
+  `contents: read` and `actions: read`. Keep the publisher and promoter pins aligned. An authorized rerun of an
+  expired stage can reuse the same root and produce a fresh receipt.
+- Configure required reviewers and use `require-approval: true` wherever approval is required.
+  The promoter checks ACA registry access before an update and waits for a provisioned, healthy revision.
+  It records the previous and new image and revision, runtime digest, receipt and approvers.
+  `wait-for-replicas: false` permits scale-to-zero while retaining the health check.
+
+The [reference caller](examples/image-release.yml) shows the whole same-run handoff. Its publish call uses four
+settings. Promotion uses six settings before any explicit approval toggle. For a separate-stage call, add only
+the stage path. Wire local product checks into the promotion job's dependencies. Keep configuration in the
+workload environment. Terraform owns initial ACA, network and pull identities. Give the publisher only the
+registry write and metadata access needed to publish and lock. The promoter needs registry read and workload
+rollout permissions. The app identity needs registry pull access. Authentication changes follow INFRA-407.
+
+### Caller examples
+
+| Caller | Publish settings | Promotion settings |
 | --- | --- | --- |
-| [`oci-publish.yml`](../.github/workflows/oci-publish.yml) | Builds one exact SHA, pushes `<registry>/<image>:<version>-<sha12>` to the shared registry, labels it with `org.opencontainers.image.revision/source`, locks the digest against delete/overwrite, optionally scans it, returns `image-ref` and EN-44 `manifest-data`. A rerun for the same SHA reuses the existing digest. | Deploy, push `latest`, inject environment configuration, rebuild an existing source |
-| [`oci-promote-containerapp.yml`](../.github/workflows/oci-promote-containerapp.yml) | In one GitHub Environment: checks the reference is `shared-registry/repo@sha256:…`, the digest exists, was built from **the calling repository** (`org.opencontainers.image.source`) and carries a source revision (optionally an expected SHA), optionally proves the run was approved for that environment, updates each Container App, waits for a healthy revision, writes a promotion record (approvers, previous and new revision/image). | Build, accept tags, change registry/identity configuration, skip the environment's protection rules |
+| MMA Backend | `publication-policy: strict`, `image-name: mma-backend-api`, `dockerfile: docker/Dockerfile.api`, `credential-environment: alpha`. Pass `NUGET_PAT` as a secret. | `promotion-policy: strict`, `environment: alpha`, `expected-image-name: mma-backend-api`, `container-apps: ca-mma-backend-api-${AZ_ENV}`, the staged `image-ref` and `publication-receipt`, and `publication-workflow: .github/workflows/image-stage-alpha.yml`. |
+| Platform | `publication-policy: strict`, `image-name: platform-api`, `dockerfile: docker/Platform.Dockerfile`, and the approved build environment. Retain the Foundation dependency. | Once the ACA target is approved, use `needs: [publish, qualify]` and the reference caller's six settings. Pass the publish job's outputs. The qualification job pulls and tests that same root. |
+| Acquisition | Use `publication-policy: strict` and `credential-environment: alpha`. Pair `acq-connectors` with `docker/hosts/connectors/Dockerfile` and `acq-processing` with `docker/hosts/processing/Dockerfile`. | After Terraform bootstrap and image ownership handoff, pass the six promotion settings with the matching repository and ACA. Add the stage path for a separate run. Enable the environment approval when required. |
 
-## Contracts
+### How the shared checks work
 
-- **Immutable artifact**: deploy only `registry/repo@sha256:<digest>`. Tags are informational and never reused.
-- **Same bytes everywhere**: environment settings come from Container App environment variables, App
-  Configuration and Key Vault — not from the image. `update-config.py`-style config injection is not supported here.
-- **Approval stays human**: configure *required reviewers* on the `prod` GitHub Environment and call promote with
-  `require-approval: true`. If GitHub has no approval for this run and environment, promotion fails before any
-  change (EN-45: missing approval cannot silently deploy). The approver logins go into the promotion record.
-- **Traceability**: source SHA (image label) → digest → environment → approvers → run URL → previous/new revision
-  in the job summary and the `oci-promotion-<env>-<attempt>` artifact (90 days). GitHub also records each
-  environment deployment. The record snapshots every app before updates and records progress after each operation;
-  `updating` means the update may have taken effect even if the command failed. An interrupted runner may prevent
-  artifact upload, so check Azure directly when no record is available.
-- **Health**: a revision must be `Provisioned` and report `Healthy`; by default at least one replica is also
-  required. `wait-for-replicas: false` removes only the replica requirement for scale-to-zero, not the positive
-  health requirement. A stopped revision that never reports `Healthy` times out; trigger it or validate separately.
-  This check is not an application-level API test.
-- **Rollback**: rerun promote with `image-ref` set to the previous shared-registry digest from the promotion record.
-  Published digests are locked and the shared registry has no untagged-manifest retention, so they stay available.
-  A caller that chains Alpha → Beta → Prod also re-promotes the lower environments when rolling Prod back; that is
-  intended (Prod never runs a digest the lower environments do not). **First cutover only:** the previous image is
-  an environment-registry tag without OCI labels, which promote rejects. Break-glass rollback is
-  `az containerapp update -n <app> -g <rg> --image <previous_image from the record>`; it works because workload
-  Terraform keeps the environment registry configured next to the shared one until phase 2.
-- **Registry access is Terraform-owned**: each Container App must already list the shared registry with a pull
-  identity that has `AcrPull` (`context_environment.shared_container_registry`). Promote checks this for every app
-  before changing any of them.
+- **Registry.** Buildx builds and generates the evidence. The pinned Crane CLI reuses Docker login to resolve
+  the tag and read raw manifests and blobs. Buildx's formatted SBOM and provenance omit the original in-toto
+  subjects. The small validator checks the raw statements against the executable manifest and returns exact ACR
+  blob references. A new tag must give a native HEAD 404 and the matching GET missing-manifest or missing-name
+  code. Other errors hold publication. Azure CLI owns the lock update and readback.
+- **Receipt.** The GitHub archive contains the compact receipt. The promoter verifies the immutable archive
+  digest and binds the root, source and scan report to the approved caller/run metadata. It reads the exact
+  root's current lock from Azure CLI. Publication performs the registry content inspection once per
+  qualification. In the same run the caller passes the successful publish job's outputs. A separate
+  stage must be a successful run of the reviewed workflow on the protected default branch. The caller
+  workflow is trusted to upload only the shared publisher's receipt under its reserved artifact name.
+  Another job in the trusted stage run, including a compromised action or dependency with artifact-upload
+  access, could fabricate a receipt in that run. Keep the stage small. Protected workflow changes, reviewed
+  pins, private runner access and environment approval are the existing controls.
+- **Scan.** Trivy supplies the SARIF target, digest and findings. Keep the report private and use it to inspect a
+  held publication. For optional exceptions, the existing runner yq parses the native YAML. One literal
+  tracked filename, scoped paths and an expiry prevent an unintended or indefinite override. Trivy applies
+  the suppression and expiry.
 
-## Consumer setup
+For a held tag lookup, inspect the native `crane digest <registry>/<image>:<tag>` result on an approved
+read-only runner. Use `az acr repository show` for lock attributes. For a held scan, read the private SARIF.
+For a rejected receipt, compare the stage path, branch, opaque locator and paired workflow pins in the
+GitHub run before retrying.
 
-1. Workload Terraform: grant the app identity `AcrPull` on `module.context_environment.shared_container_registry.id`
-   and set the registry server to its `login_server` (see the MemsMobile.Backend adoption PR).
-2. GitHub: `OP_CONNECT_TOKEN` secret (existing); environment variables `OP_ADMIN_VAULT_NAME`, `AZ_APPR`,
-   `AZ_SUBSCRIPTION_ID`, `AZ_RG`, `AZ_ENV` (existing); required reviewers on `prod` (**administrator action**).
-3. Copy [examples/image-release.yml](examples/image-release.yml), replace `REVIEWED_MERGED_SHA` with the merged
-   AardexActions commit, set image/Dockerfile/app names. The caller must grant `actions: read` (approval proof).
+## Legacy callers and historical rollback
 
-### With release-management (EN-44 manifest)
+Existing callers default to `legacy` with `vulnerability-gate: report`, HIGH/CRITICAL,
+exclusion of unfixed findings, and best-effort locking. `block` withholds qualification
+independently of `require-immutable-lock`. `off` skips the legacy scan.
+Transitional publish controls include `source-ref`, `platforms`, `build-args`, `runs-on`, `nuget-secret`,
+`vulnerability-gate` and `require-immutable-lock`. Strict publication selects its shared security policy once.
+`registry` and `expected-registry` default to the shared ACR. Use `AZ_RG` and `AZ_ENV` from the target environment.
+Only use `resource-group` or `wait-for-replicas` for a workload that needs an override.
 
-Build at the approved release SHA, then attach the digest to the immutable release record:
+For a qualified shared-registry digest, use the same strict promotion path while its receipt remains available.
+For an approved historical shared-registry rollback, use `promotion-policy: historical-rollback`, the exact
+previous root, `expected-image-name`, `expected-source-sha` and a recorded `rollback-reason`. The protected
+environment supplies the exact allowed root in `OCI_HISTORICAL_ROLLBACK_REFS`, one reference per line, and
+requires a recorded human approval. Keep the prior root and pull identity available. For the first MMA cutover,
+retain the existing environment-registry rollback runbook until a shared-registry rollback root is qualified.
 
-```yaml
-  resolve:   # release-management command: resolve -> outputs.sha
-  image:
-    needs: resolve
-    uses: aardex/AardexActions/.github/workflows/oci-publish.yml@REVIEWED_MERGED_SHA
-    with: { image-name: example-api, source-ref: '${{ needs.resolve.outputs.sha }}', version: '...' }
-  publish:   # release-management command: publish
-    #   manifest-data: ${{ needs.image.outputs.manifest-data }}
-```
+## EN-44 Release Manifest
 
-Promotion can then pass `expected-source-sha` = the release tag SHA so a digest from another source is rejected.
-Repositories not yet on release-management use the same workflows without the manifest step.
+Pass `manifest-data` to [release management](../release-management/README.md) when the stage source SHA
+matches the release SHA. The existing `artifacts` section holds the ACR root reference and digest. The
+`sbom` and `provenance` sections point to the exact digest-addressed blobs in ACR. EN-45 verifies the
+contents and EN-44 records their declarations. Managed releases can archive the receipt and SARIF through
+existing release asset retention when available.
 
-## Network and identity
+## Initial adoption and MMA Alpha acceptance
 
-Defaults run on the `aardex` runner group (GitHub-hosted runners with Azure private networking), which resolves the
-shared registry through its private endpoint once `TerraformConnectivity` links `privatelink.azurecr.io` to the
-runner VNet. Override `runs-on` (JSON) only while public registry access is still enabled. The existing GitHub
-automation principal (`AZ_APPR`) is the only identity with `AcrPush`; runtime identities are pull-only.
+1. **MMA #173/#179.** Review the Backend Alpha Terraform saved plan and complete its separately
+   authorized apply before any promotion. Confirm the shared private registry and login/data DNS paths,
+   runner access, the app's managed identity and both registry bindings for cutover. In
+   `image-stage-alpha.yml`, use strict publication and remove the caller receipt job.
+   In `image-promote.yml`, require the shared locator on direct strict dispatch and set
+   `publication-workflow: .github/workflows/image-stage-alpha.yml`. Use the separate stage and
+   promotion paths for the pilot. Keep PowerSync and the legacy fallback path.
+2. **At the stage hold point.** Record the root, runtime digest, matching source SHA, and exact
+   SPDX and SLSA v1 references. Confirm a blocking clean scan, retained SARIF and shared receipt,
+   the ACR root and retry-tag attributes, and continued availability of the attested artifact.
+   Rerun the same stage and confirm the same root is reused. Attempt promotion without a valid receipt
+   in an isolated source fixture and verify no ACA mutation.
+3. **After separate operational authorization.** Promote the same root to Alpha using the verified receipt.
+   Observe a real private ACA pull by managed identity, then smoke-test API functionality, restart and scale.
+   Verify the previous image and rollback under the approved path. Review the saved plan for image drift.
+   Record the outcomes under INFRA-449 before downstream activation.
+4. **Platform #122.** Keep Foundation bound to the exact commit. Replace archive construction and loading
+   with the strict stage call and a private read-only qualification job pulling the published root.
+   Preserve effective non-root UID, content exclusions, live/ready, unmatched 404 and graceful shutdown checks
+   in the runtime script. Gate promotion on their success and update `docs/platform-delivery.md`.
+5. **Acquisition #256.** Stage `acq-connectors` and `acq-processing` independently from their existing
+   Dockerfiles and feed the qualified roots to the corresponding keys of `foundation_host_images`.
+   Terraform provisions the hosts with the approved registry and pull identity. Before shared promotion,
+   explicitly transfer each image field to workflow ownership while preserving Terraform ownership of
+   configuration and resources. Keep Legacy Mapper #259 and MinewBridge #16 on their coordinated PRs.
 
-## Limits
+## Isolated validation
 
-- Single-platform images (default `linux/amd64`): the source checks read the single image config.
-- **Accepted limitation — SBOM and provenance.** The release standard lists SBOM and artifact provenance as
-  "where applicable", progressively added to the Release Manifest; EN-44 records them explicitly as `missing`
-  by default. This workflow produces neither: BuildKit provenance/SBOM attestations would turn the digest into an
-  image index and break the single-config source check, and nothing consumes them yet. Provenance today is the
-  OCI `revision`/`source` labels checked at promotion plus the immutable digest in the manifest `artifacts`
-  section. Adding attestations is a separate, reviewed change when a consumer (e.g. signature/attestation
-  verification at deploy) exists.
-- `credential-environment`: `AZ_APPR` is environment-scoped in current consumers, so callers pass an environment
-  (e.g. `alpha`); the publish job then appears as an `alpha` deployment. An empty value (no environment) has not
-  been exercised yet.
-- The delete/overwrite lock is best effort; the summary shows whether it applied.
-- `vulnerability-gate` defaults to `report` to keep current consumer behaviour; set `block` to enforce.
-- Container Apps only. Terraform-owned images (images set by `acr_docker_image` in workload Terraform) must first
-  move image ownership to promotion — see the adoption PRs.
-
-## Local validation
-
-Install `release-management/requirements-ci.txt` in a virtual environment, then run
-`python -m unittest discover -s oci-release/tests -v`. Workflow step tests use temporary local fixtures
-and fake Azure CLI, GitHub CLI and Docker executables; they do not contact Azure or a registry.
+Install `release-management/requirements-ci.txt` in a disposable environment. Run
+`python -m unittest discover -s oci-release/tests -v` and the shared Trivy fixtures with a clean environment
+and synthetic values only. These tests use in-memory OCI/Actions fixtures and temporary fake commands.
+The OCI source CI runs the same fixture suite and actionlint on the shared workflows and reference caller.

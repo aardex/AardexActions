@@ -9,7 +9,7 @@
 | Checkov | Static checks on the repository (`directory: .`, `framework: all`), including applicable IaC, Dockerfiles and GitHub workflows. Excludes `.terraform` and `.security-reports`. No rule is skipped by the action's default config. | Fails on findings (`soft-fail: 'false'`), scanner errors or missing SARIF. |
 | Trivy | Filesystem scan (`fs .`) for `vuln,secret,misconfig` at `HIGH,CRITICAL` severity. Excludes `.git`, `.terraform` and `.security-reports`. | Findings are informational (`exit-code: '0'`); scanner errors or missing SARIF fail. |
 
-A red Checkov job with an uploaded report can therefore be an **expected finding outcome**, not a broken integration. A green Trivy job does **not** mean zero findings. Severity filtering and filesystem dependency detection are not an exhaustive secret, .NET dependency or image inventory. Neither action inspects built image layers or validates the deployed Azure environment.
+A red Checkov job with an uploaded report can therefore be an **expected finding outcome**, not a broken integration. A green Trivy job does **not** mean zero findings. Severity filtering and filesystem dependency detection are not an exhaustive secret, .NET dependency or image inventory. Source scans do not inspect built image layers or validate the deployed Azure environment. Trivy supports an explicit image mode for digest-addressed registry images.
 
 ## Add a workflow to a consumer repository
 

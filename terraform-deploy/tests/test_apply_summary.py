@@ -98,6 +98,18 @@ class ApplySummaryTests(unittest.TestCase):
         self.assertNotIn(details, result.stdout + result.stderr)
         self.assertEqual(plan.read_bytes(), payload)
 
+    def test_private_diagnostics_preserve_failure_without_publishing_stderr(self):
+        result = self.bash(
+            'bash "$ACTION_PATH/run-terraform.sh" apply terraform apply',
+            FIXTURE_EXIT='17', TERRAFORM_PRIVATE_DIAGNOSTICS='true',
+            TERRAFORM_DIAGNOSTICS_MODE='human-readable',
+        )
+        self.assertEqual(result.returncode, 17)
+        summary = (self.root / "summary").read_text()
+        self.assertIn('Terraform apply failed', summary)
+        self.assertNotIn('synthetic-error', summary)
+        self.assertNotIn('synthetic-error', result.stdout + result.stderr)
+
     def test_failed_apply_publishes_only_stderr_size_in_default_mode(self):
         result = self.bash('bash "$ACTION_PATH/run-terraform.sh" apply terraform apply',
                            FIXTURE_EXIT='17', FIXTURE_STDERR='discarded' + '&' * 33000 + '<failure>',

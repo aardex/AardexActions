@@ -2,12 +2,26 @@ name: terraform-apply-saved
 description: Apply an independently reviewed, single-use Azure Blob Terraform plan
 
 inputs:
+  auth-mode:
+    required: false
+    default: 'legacy'
+    description: "Azure authentication mode: legacy or oidc"
   azure-credentials:
-    required: true
-    description: "Existing deployment service-principal credentials"
+    required: false
+    description: "Existing deployment service-principal credentials for legacy authentication"
+  azure-client-id:
+    required: false
+    description: "Microsoft Entra application client ID for OIDC"
+  azure-tenant-id:
+    required: false
+    description: "Microsoft Entra tenant ID for OIDC"
   azure-subscription:
     required: false
-    description: "Deployment subscription override"
+    description: "Deployment subscription override; required in OIDC mode"
+  reuse-oidc-session:
+    required: false
+    default: 'false'
+    description: "Reuse the verified OIDC job session created by a parent action"
   github-token:
     required: true
     description: "Read token for private Terraform modules"
@@ -49,7 +63,28 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Validate Azure authentication
+      shell: bash
+      env:
+        AUTH_MODE: ${{ inputs.auth-mode }}
+        HAS_AZURE_CREDENTIALS: ${{ inputs.azure-credentials != '' }}
+        OIDC_CLIENT_ID: ${{ inputs.azure-client-id }}
+        OIDC_TENANT_ID: ${{ inputs.azure-tenant-id }}
+        OIDC_SUBSCRIPTION_ID: ${{ inputs.azure-subscription }}
+        REUSE_OIDC_SESSION: ${{ inputs.reuse-oidc-session }}
+      run: bash "$GITHUB_ACTION_PATH/../azure-oidc-login/validate-terraform-auth.sh"
+
+    - name: Configure native Terraform OIDC
+      if: ${{ inputs.auth-mode == 'oidc' && inputs.reuse-oidc-session == 'false' }}
+      shell: bash
+      env:
+        OIDC_CLIENT_ID: ${{ inputs.azure-client-id }}
+        OIDC_TENANT_ID: ${{ inputs.azure-tenant-id }}
+        OIDC_SUBSCRIPTION_ID: ${{ inputs.azure-subscription }}
+      run: bash "$GITHUB_ACTION_PATH/../azure-oidc-login/prepare-env.sh"
+
     - name: Authenticate deployment identity
+      if: ${{ inputs.auth-mode == 'legacy' }}
       shell: bash
       env:
         AZURE_CREDENTIALS: ${{ inputs.azure-credentials }}
@@ -63,12 +98,13 @@ runs:
         az account set --subscription "$subscription_id"
 
     - name: Setup Terraform
-      uses: hashicorp/setup-terraform@v3
+      uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
       with:
         terraform_version: 1.13.3
         terraform_wrapper: false
 
     - name: Configure private module access
+      if: ${{ inputs.auth-mode == 'legacy' }}
       shell: bash
       env:
         PRIVATE_MODULES_GITHUB_TOKEN: ${{ inputs.github-token }}
@@ -89,9 +125,12 @@ runs:
       shell: bash
       working-directory: ${{ inputs.directory }}
       env:
+        TERRAFORM_PRIVATE_DIAGNOSTICS: ${{ inputs.auth-mode == 'oidc' }}
         EXPECTED_COMMIT: ${{ inputs.plan-commit }}
         EXPECTED_WORKSPACE: ${{ inputs.plan-workspace }}
         TERRAFORM_DIAGNOSTICS_MODE: ${{ inputs.apply-summary-mode }}
+        AUTH_MODE: ${{ inputs.auth-mode }}
+        PRIVATE_MODULES_GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
         umask 077
         [[ "$EXPECTED_COMMIT" =~ ^[0-9a-f]{40}$ && "$EXPECTED_WORKSPACE" =~ ^[A-Za-z0-9_.-]{1,100}$ ]] || exit 1
@@ -100,13 +139,22 @@ runs:
         root=${root%/}; root=${root:-.}
         [[ "$root" =~ ^[A-Za-z0-9_./-]{1,200}$ ]] || exit 1
         [[ "$actual_commit" == "$EXPECTED_COMMIT" ]] || { echo 'Checkout does not match the reviewed commit.' >&2; exit 1; }
-        bash "${{ github.action_path }}/../terraform-deploy/run-terraform.sh" init terraform init -upgrade -input=false -no-color
+        bash "${{ github.action_path }}/../azure-oidc-login/with-terraform-git-auth.sh" \
+          bash "${{ github.action_path }}/../terraform-deploy/run-terraform.sh" init terraform init -upgrade -input=false -no-color
         terraform workspace select "$EXPECTED_WORKSPACE" > workspace-result.txt 2>&1 || { echo 'Terraform workspace selection failed.' >&2; exit 1; }
         actual_workspace=$(terraform workspace show 2>/dev/null) || exit 1
         [[ "$actual_workspace" == "$EXPECTED_WORKSPACE" ]] || exit 1
         version=$(terraform version -json 2>/dev/null | jq -er .terraform_version) || exit 1
         [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
         { echo "version=$version"; echo "root=$root"; } >> "$GITHUB_OUTPUT"
+
+    - name: Authenticate deployment identity with OIDC
+      if: ${{ inputs.auth-mode == 'oidc' && inputs.reuse-oidc-session == 'false' }}
+      uses: aardex/AardexActions/azure-oidc-login@3e058968587702ad170e06708d586fce4335064d
+      with:
+        client-id: ${{ inputs.azure-client-id }}
+        tenant-id: ${{ inputs.azure-tenant-id }}
+        subscription-id: ${{ inputs.azure-subscription }}
 
     - name: Verify and claim reviewed plan
       id: acquire
@@ -129,6 +177,7 @@ runs:
       shell: bash
       working-directory: ${{ inputs.directory }}
       env:
+        TERRAFORM_PRIVATE_DIAGNOSTICS: ${{ inputs.auth-mode == 'oidc' }}
         REVIEWED_PLAN_PATH: ${{ steps.acquire.outputs.plan-path }}
         EXPECTED_SHA256: ${{ inputs.plan-sha256 }}
         PLAN_EXPIRES_AT: ${{ steps.acquire.outputs.expires-at }}
