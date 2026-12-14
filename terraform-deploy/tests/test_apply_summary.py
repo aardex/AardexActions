@@ -57,17 +57,16 @@ class ApplySummaryTests(unittest.TestCase):
                 for value in (outcome, exit_code, 'alpha', 'a' * 40, 'fixture/plan'):
                     self.assertIn(value, output)
                 if outcome == 'success':
-                    self.assertIn('<details>', output)
-                    self.assertIn('synthetic-success', output)
-                    self.assertIn('synthetic-error &lt;bad&gt;&amp;', output)
+                    self.assertNotIn('synthetic-success', output)
+                    self.assertNotIn('synthetic-error', output)
                 else:
-                    self.assertNotIn('<details>', output)
+                    self.assertIn('<details>', output)
                     self.assertNotIn('synthetic-success', output)
                     self.assertNotIn('synthetic-error', output)
                 self.assertNotIn('<bad>', output)
 
     def test_default_summary_does_not_disclose_captured_output(self):
-        (self.root / 'apply-result.txt').write_text('synthetic-secret\n\x1b[32mApply complete! Resources: 5 added, 7 changed, 1 destroyed.\x1b[0m\n')
+        (self.root / 'apply-result.txt').write_text('{"type":"change_summary","changes":{"add":5,"change":7,"remove":1,"operation":"apply"},"untouched":"synthetic-secret"}\n')
         result = self.render(APPLY_OUTCOME='success', APPLY_EXIT_CODE='0', APPLY_SUMMARY_MODE='counts-only')
         self.assertEqual(result.returncode, 0)
         summary = (self.root / 'summary').read_text()
@@ -93,7 +92,7 @@ class ApplySummaryTests(unittest.TestCase):
         self.assertFalse((self.root / 'summary').exists())
         result = self.bash(script, EXPECTED_SHA256=hashlib.sha256(payload).hexdigest(), **env)
         self.assertEqual(result.returncode, 17)
-        self.assertIn(details, (self.root / 'summary').read_text())
+        self.assertIn('Azure authorization denied', (self.root / 'summary').read_text())
         self.assertNotIn('private apply stdout', (self.root / 'summary').read_text())
         self.assertNotIn(details, result.stdout + result.stderr)
         self.assertEqual(plan.read_bytes(), payload)
@@ -113,11 +112,11 @@ class ApplySummaryTests(unittest.TestCase):
     def test_failed_apply_publishes_only_stderr_size_in_default_mode(self):
         result = self.bash('bash "$ACTION_PATH/run-terraform.sh" apply terraform apply',
                            FIXTURE_EXIT='17', FIXTURE_STDERR='discarded' + '&' * 33000 + '<failure>',
-                           APPLY_SUMMARY_MODE='counts-only')
+                           TERRAFORM_DIAGNOSTICS_MODE='counts-only')
         self.assertEqual(result.returncode, 17)
         summary = (self.root / 'summary').read_text()
         # The stderr byte count is the only information from the capture.
-        self.assertIn('Captured Terraform stderr', summary)
+        self.assertIn('Captured Terraform output', summary)
         self.assertIn('exit status 17', summary.lower())
         self.assertNotIn('&lt;failure&gt;', summary)
         self.assertNotIn('discarded', summary)
@@ -126,22 +125,24 @@ class ApplySummaryTests(unittest.TestCase):
         self.assertNotIn('<failure>', result.stdout + result.stderr)
         self.assertEqual(list(self.root.glob('terraform-diagnostic.*')), [])
 
-    def test_truncates_to_bounded_tail_and_escapes(self):
-        (self.root / 'apply-result.txt').write_text('discarded-marker' + '&' * 200000 + '<actual-error>')
+    def test_bounds_apply_results_without_publishing_values(self):
+        import json
+        event = {'type': 'apply_complete', 'hook': {'resource': {'addr': 'terraform_data.example'},
+                                                    'action': 'create', 'id_value': 'private-id'}}
+        (self.root / 'apply-result.txt').write_text((json.dumps(event) + '\n') * 300)
         result = self.render(APPLY_OUTCOME='success', APPLY_EXIT_CODE='0')
         self.assertEqual(result.returncode, 0)
         summary = (self.root / 'summary').read_text()
-        self.assertIn('Output truncated', summary)
-        self.assertIn('&lt;actual-error&gt;', summary)
-        self.assertNotIn('discarded-marker', summary)
-        self.assertLess(len(summary.encode()), 1024 * 1024)
+        self.assertIn('truncated after 200', summary)
+        self.assertEqual(summary.count('create terraform_data.example: completed'), 200)
+        self.assertNotIn('private-id', summary)
 
     def test_unknown_exit_does_not_show_stale_result_file(self):
         (self.root / 'apply-result.txt').write_text('stale-fixture')
         result = self.render(APPLY_OUTCOME='failure', APPLY_EXIT_CODE='')
         self.assertEqual(result.returncode, 0)
         summary = (self.root / 'summary').read_text()
-        self.assertIn('Apply output unavailable', summary)
+        self.assertIn('See the failed Terraform step', summary)
         self.assertNotIn('stale-fixture', summary)
 
     def test_failed_cleanup_does_not_publish_stale_result(self):
