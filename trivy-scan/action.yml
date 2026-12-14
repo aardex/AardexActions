@@ -47,6 +47,18 @@ inputs:
     description: Artifact retention in days
     required: false
     default: '7'
+  private-module-token:
+    description: Optional read token for private Terraform module repositories (fs mode; e.g. the existing PAT secret)
+    required: false
+    default: ''
+  private-module-repositories:
+    description: Newline-separated https://github.com/<owner>/<repo>.git sources the token may read
+    required: false
+    default: https://github.com/aardex/TerraformModules.git
+  require-private-modules:
+    description: Fail when the token is empty, except on Dependabot runs (scan continues with a warning)
+    required: false
+    default: 'false'
 
 outputs:
   image-result:
@@ -103,11 +115,62 @@ runs:
         echo "config=$config" >> "$GITHUB_OUTPUT"
         echo "ignore=$ignore" >> "$GITHUB_OUTPUT"
 
+    - name: Prepare private Terraform module access
+      id: git
+      shell: bash
+      env:
+        SCAN_TYPE: ${{ inputs.scan-type }}
+        TOKEN: ${{ inputs.private-module-token }}
+        REPOSITORIES: ${{ inputs.private-module-repositories }}
+        REQUIRED: ${{ inputs.require-private-modules }}
+        PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        ACTOR: ${{ github.actor }}
+      run: |
+        set -euo pipefail
+        [[ "$REQUIRED" =~ ^(true|false)$ ]] || { echo '::error::require-private-modules must be true or false.'; exit 1; }
+        if [[ -n "$TOKEN" && "$SCAN_TYPE" != fs ]]; then
+          echo '::error::private-module-token applies to filesystem scans only.'; exit 1
+        fi
+        # The scan step always reads this file as its global Git config. It includes the
+        # caller's global config, so Git behaves as before when no token is supplied.
+        config=$(mktemp "$RUNNER_TEMP/trivy-gitconfig.XXXXXXXX")
+        if [[ -n "${GIT_CONFIG_GLOBAL:-}" ]]; then
+          printf '[include]\n\tpath = %s\n' "$GIT_CONFIG_GLOBAL" >> "$config"
+        else
+          printf '[include]\n\tpath = %s\n\tpath = %s\n' \
+            "${XDG_CONFIG_HOME:-$HOME/.config}/git/config" "$HOME/.gitconfig" >> "$config"
+        fi
+        echo "config=$config" >> "$GITHUB_OUTPUT"
+        if [[ -z "$TOKEN" ]]; then
+          [[ "$REQUIRED" == true ]] || exit 0
+          if [[ "$PR_AUTHOR" == 'dependabot[bot]' || "$ACTOR" == 'dependabot[bot]' ]]; then
+            message='The private module token is not available to this Dependabot run; Trivy scans without private module internals.'
+            echo "::warning::$message"; echo "$message" >> "$GITHUB_STEP_SUMMARY"; exit 0
+          fi
+          echo '::error::private-module-token is required for this scan.'; exit 1
+        fi
+        # The helper reads the token from the scan step environment; no file holds it.
+        printf '[credential "https://github.com"]\n\tuseHttpPath = true\n' >> "$config"
+        while read -r repository; do
+          [[ -n "$repository" ]] || continue
+          [[ "$repository" =~ ^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.git$ ]] ||
+            { echo '::error::private-module-repositories entries must be https://github.com/<owner>/<repo>.git.'; exit 1; }
+          # shellcheck disable=SC2016 # expanded by Git's credential helper, not here
+          printf '[credential "%s"]\n\thelper = "!f() { test \\"$1\\" = get || exit 0; echo username=x-access-token; echo password=$PRIVATE_MODULE_TOKEN; }; f"\n' \
+            "$repository" >> "$config"
+          GIT_CONFIG_GLOBAL="$config" PRIVATE_MODULE_TOKEN="$TOKEN" GIT_TERMINAL_PROMPT=0 \
+            git ls-remote --exit-code "$repository" HEAD >/dev/null ||
+            { echo "::error::Cannot read $repository with private-module-token."; exit 1; }
+        done <<< "$REPOSITORIES"
+
     - name: Scan with Trivy
       id: scan
       continue-on-error: true
       uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
       env:
+        GIT_CONFIG_GLOBAL: ${{ steps.git.outputs.config }}
+        GIT_TERMINAL_PROMPT: '0'
+        PRIVATE_MODULE_TOKEN: ${{ inputs.private-module-token }}
         TRIVY_IMAGE_SRC: ${{ inputs.scan-type == 'image' && 'remote' || env.TRIVY_IMAGE_SRC }}
         TRIVY_IGNORE_UNFIXED: ${{ inputs.scan-type == 'image' && inputs.ignore-unfixed || env.TRIVY_IGNORE_UNFIXED }}
         TRIVY_SEVERITY: ${{ inputs.scan-type == 'image' && inputs.severity || env.TRIVY_SEVERITY }}
@@ -189,3 +252,10 @@ runs:
           echo '::error::Trivy found vulnerabilities at the selected severity.'
           exit 1
         fi
+
+    - name: Remove private module Git configuration
+      if: ${{ always() && steps.git.outputs.config != '' }}
+      shell: bash
+      env:
+        CONFIG: ${{ steps.git.outputs.config }}
+      run: rm -f "$CONFIG"

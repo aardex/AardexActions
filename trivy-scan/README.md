@@ -28,6 +28,29 @@ with:
 
 Both files are optional; a **specified but missing** file fails. Existing implicit Trivy config/ignore files are not opt-in overrides: pass their path explicitly to use them. `scan-ref`, `scanners`, `severity`, `skip-dirs`, `exit-code`, `artifact-name`, `retention-days` are optional inputs. CLI inputs override matching config values. No ignore file means **no suppressed findings**; never add a secret finding to an ignore file instead of handling the incident. Severity filtering may hide some secrets; review scanner behavior before treating this as exhaustive. `fs` does not inspect image layers; the existing `azure-container-app-deploy` action separately scans a published image.
 
+## Private Terraform modules
+
+Filesystem scans evaluate Terraform module sources that Trivy can download. To include private module internals, pass a read token that the job already holds:
+
+```yaml
+with:
+  private-module-token: ${{ secrets.PAT_TOKEN }}
+  # Optional: defaults to https://github.com/aardex/TerraformModules.git (newline-separated list)
+  private-module-repositories: https://github.com/aardex/TerraformModules.git
+  # Optional: fail when the token is empty (Dependabot runs warn and continue)
+  require-private-modules: 'true'
+```
+
+The action points the scan step's Git at a temporary global config. That config includes the caller's global Git config and adds a credential helper only for the listed repositories. The helper reads the token from the scan step's environment, so no file contains it. The action checks each repository with `git ls-remote` before scanning, fails if access is missing, and removes the config at the end of the job. Without a token, Git behaves as before. Image mode rejects the token.
+
+`require-private-modules: 'true'` fails the scan when the token is empty, except on runs authored by or triggered by `dependabot[bot]`. Dependabot only receives Dependabot secrets. In that case the scan still runs and blocks on everything it can resolve, but without private module internals, and the job summary records a warning.
+
+Limitations (Trivy `v0.70.0`):
+
+- Trivy logs an unresolved module as a warning and continues. It has no native option to fail the scan, so review the scan log when module coverage matters.
+- A `?ref=` containing `/` (a branch such as `feature/x`) is truncated and does not load. Pin module sources to a tag or commit SHA.
+- The filesystem vulnerability scan reads NuGet `packages.lock.json`, `packages.config` and central `Directory.Packages.props`, not `*.csproj` `PackageReference` versions. A .NET repository with none of these files has no NuGet coverage at PR time. NuGet packages that ship in an image are covered by image mode, which reads the published `*.deps.json`.
+
 ## Registry image scan
 
 Authenticate to the registry before calling the composite. Set `scan-type: image` and
