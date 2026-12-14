@@ -24,7 +24,7 @@ The architecture owner accepts the administrative risk of reusing the existing C
 
 On failure, OIDC saved apply keeps Terraform stderr on the runner even when human-readable mode is selected.
 
-Human-readable summaries can expose values Terraform does not recognize as sensitive, resource identifiers and outputs. GitHub masking is not guaranteed. Enable only when the workflow-run audience is authorized; verify the summary actually uploaded and compare the ID and SHA before accepting a review. The human section is omitted above 180000 bytes. Plans over 32 MiB are rejected. Runner termination can leave local sensitive files; protect and clean persistent runners. Lifecycle deletion is asynchronous.
+Human-readable summaries can expose values Terraform does not recognize as sensitive, resource identifiers and outputs. GitHub masking is not guaranteed. Enable them only when the workflow-run audience is authorized. Verify the summary rendered and compare the plan ID and SHA before accepting a review. The plan summary marks text truncated above 180,000 bytes. Complete review of a truncated plan requires authorized inspection of the exact saved binary in a restricted environment before approval. Plans over 32 MiB are rejected. Protect and clean persistent runners. Lifecycle deletion is asynchronous. [Plan summary limits and review](../terraform-deploy/README.md#optional-human-readable-plan-and-security)
 
 The inactive [unified workflow example](../terraform-deploy/examples/persistence-alpha-plan.yml) shows the three execution modes. Replace `ACTION_COMMIT` with a reviewed commit and supply existing credentials and configuration.
 
