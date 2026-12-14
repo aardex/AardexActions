@@ -30,4 +30,4 @@ jobs:
           command -v terraform >/dev/null
           env -i PATH="$PATH" HOME="$fixture_dir" TMPDIR="$fixture_dir" python3 -m unittest \
             test_plan.PlanTests test_plan.LocalTerraformTests.test_real_failed_plan_redacts_diagnostics \
-            test_apply_summary.ApplySummaryTests test_plan_store
+            test_apply_summary.ApplySummaryTests test_plan_store test_observability

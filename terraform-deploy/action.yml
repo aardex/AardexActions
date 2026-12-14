@@ -43,12 +43,12 @@ inputs:
     description: "Additional arguments to pass to terraform plan (e.g., '-refresh=true -replace=xxx')"
   plan-summary-mode:
     required: false
-    default: 'counts-only'
-    description: "Plan and pre-plan diagnostics: counts-only or human-readable (may expose sensitive data)"
+    default: 'human-readable'
+    description: "Plan and pre-plan diagnostics: counts-only or human-readable (values obfuscated)"
   apply-summary-mode:
     required: false
-    default: 'counts-only'
-    description: "Apply summary and diagnostics: counts-only or human-readable (may expose sensitive data)"
+    default: 'human-readable'
+    description: "Apply summary and diagnostics: counts-only or human-readable (values obfuscated)"
   plan-storage:
     required: false
     default: 'none'
@@ -101,7 +101,7 @@ runs:
         AUTH_MODE: ${{ inputs.auth-mode }}
         STORAGE_MODE: ${{ inputs.plan-storage }}
         APPLY_INPUT: ${{ inputs.apply }}
-        SUMMARY_MODE: ${{ inputs.plan-summary-mode }}
+        SUMMARY_MODE: ${{ inputs.execution-mode == 'reviewed-destroy-plan' && 'counts-only' || inputs.plan-summary-mode }}
         STORAGE_ACCOUNT: ${{ inputs.plan-storage-account }}
         PLAN_CONTAINER: ${{ inputs.plan-storage-container }}
         EVENT_CONTAINER: ${{ inputs.plan-events-container }}
@@ -228,22 +228,20 @@ runs:
       shell: bash
       working-directory: ${{ inputs.directory }}
       env:
-        TERRAFORM_DIAGNOSTICS_MODE: ${{ inputs.plan-summary-mode }}
-        TERRAFORM_PRIVATE_DIAGNOSTICS: ${{ inputs.auth-mode == 'oidc' }}
+        TERRAFORM_DIAGNOSTICS_MODE: ${{ inputs.execution-mode == 'reviewed-destroy-plan' && 'counts-only' || inputs.plan-summary-mode }}
         AUTH_MODE: ${{ inputs.auth-mode }}
         PRIVATE_MODULES_GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
         bash "${{ github.action_path }}/../azure-oidc-login/with-terraform-git-auth.sh" \
-          bash "${{ github.action_path }}/run-terraform.sh" init terraform init -upgrade -input=false -no-color
+          bash "${{ github.action_path }}/run-terraform.sh" init terraform init -upgrade -input=false -json
 
     - name: Terraform Validate
       if: ${{ inputs.execution-mode != 'reviewed-apply' }}
       shell: bash
       working-directory: ${{ inputs.directory }}
       env:
-        TERRAFORM_DIAGNOSTICS_MODE: ${{ inputs.plan-summary-mode }}
-        TERRAFORM_PRIVATE_DIAGNOSTICS: ${{ inputs.auth-mode == 'oidc' }}
-      run: bash "${{ github.action_path }}/run-terraform.sh" validate terraform validate -no-color
+        TERRAFORM_DIAGNOSTICS_MODE: ${{ inputs.execution-mode == 'reviewed-destroy-plan' && 'counts-only' || inputs.plan-summary-mode }}
+      run: bash "${{ github.action_path }}/run-terraform.sh" validate terraform validate -json
 
     - name: Terraform Plan
       id: plan
@@ -251,19 +249,18 @@ runs:
       shell: bash
       working-directory: ${{ inputs.directory }}
       env:
-        TERRAFORM_PRIVATE_DIAGNOSTICS: ${{ inputs.auth-mode == 'oidc' }}
         PLAN_ARGS: ${{ inputs.plan-args }}
-        TERRAFORM_DIAGNOSTICS_MODE: ${{ inputs.plan-summary-mode }}
+        TERRAFORM_DIAGNOSTICS_MODE: ${{ inputs.execution-mode == 'reviewed-destroy-plan' && 'counts-only' || inputs.plan-summary-mode }}
         EXECUTION_MODE: ${{ inputs.execution-mode }}
       run: |
         rm -f tfplan.tfplan result.txt
 
         if [ -f "terraform.tfvars" ]; then
           echo "✅ terraform.tfvars found, using it."
-          CMD=(terraform plan -input=false -no-color -var-file="terraform.tfvars")
+          CMD=(terraform plan -input=false -var-file="terraform.tfvars")
         else
           echo "⚠️ No terraform.tfvars found, running plan without it."
-          CMD=(terraform plan -input=false -no-color)
+          CMD=(terraform plan -input=false)
         fi
 
         if [ -n "$PLAN_ARGS" ]; then
@@ -273,7 +270,7 @@ runs:
         if [[ "$EXECUTION_MODE" == reviewed-destroy-plan ]]; then
           CMD+=(-destroy -detailed-exitcode=false)
         fi
-        CMD+=(-out=tfplan.tfplan)
+        CMD+=(-json -out=tfplan.tfplan)
 
         bash "${{ github.action_path }}/run-terraform.sh" plan "${CMD[@]}"
 
@@ -309,7 +306,7 @@ runs:
       working-directory: ${{ inputs.directory }}
       env:
         PLAN_OUTCOME: ${{ steps.plan.outcome }}
-        PLAN_SUMMARY_MODE: ${{ inputs.plan-summary-mode }}
+        PLAN_SUMMARY_MODE: ${{ inputs.execution-mode == 'reviewed-destroy-plan' && 'counts-only' || inputs.plan-summary-mode }}
       run: bash "${{ github.action_path }}/summarize-plan.sh"
 
     - name: Check secure plan review summary
@@ -318,7 +315,7 @@ runs:
       env:
         COUNTS_READY: ${{ steps.summary.outputs.counts-ready }}
         HUMAN_READY: ${{ steps.summary.outputs.human-ready }}
-        SUMMARY_MODE: ${{ inputs.plan-summary-mode }}
+        SUMMARY_MODE: ${{ inputs.execution-mode == 'reviewed-destroy-plan' && 'counts-only' || inputs.plan-summary-mode }}
       run: |
         [[ "$COUNTS_READY" == true ]] || { echo 'Plan counts are unavailable; secure publication stopped.' >&2; exit 1; }
         case "$SUMMARY_MODE" in
@@ -369,9 +366,8 @@ runs:
       shell: bash
       working-directory: ${{ inputs.directory }}
       env:
-        TERRAFORM_PRIVATE_DIAGNOSTICS: ${{ inputs.auth-mode == 'oidc' }}
         TERRAFORM_DIAGNOSTICS_MODE: ${{ inputs.apply-summary-mode }}
-      run: bash "${{ github.action_path }}/run-terraform.sh" apply terraform apply -input=false -no-color -json=false -auto-approve tfplan.tfplan
+      run: bash "${{ github.action_path }}/run-terraform.sh" apply terraform apply -input=false -json -auto-approve tfplan.tfplan
 
     - name: Summarize Terraform apply
       if: ${{ always() && steps.apply_plan.outcome != 'skipped' }}
@@ -427,7 +423,7 @@ runs:
     # saved-apply action so it remains independent of the reviewed checkout.
     - name: Apply reviewed saved plan
       if: ${{ inputs.execution-mode == 'reviewed-apply' && inputs.auth-mode == 'legacy' }}
-      uses: aardex/AardexActions/terraform-apply-saved@b47008ab316609f3287f43e5a8c3ca617ff761e7
+      uses: aardex/AardexActions/terraform-apply-saved@d0c20d15e770478582e1c51c6d74cdae9add7688
       with:
         azure-credentials: ${{ inputs.azure-credentials }}
         azure-subscription: ${{ inputs.azure-subscription }}
@@ -445,7 +441,7 @@ runs:
 
     - name: Apply reviewed saved plan with OIDC
       if: ${{ inputs.execution-mode == 'reviewed-apply' && inputs.auth-mode == 'oidc' }}
-      uses: aardex/AardexActions/terraform-apply-saved@b47008ab316609f3287f43e5a8c3ca617ff761e7
+      uses: aardex/AardexActions/terraform-apply-saved@d0c20d15e770478582e1c51c6d74cdae9add7688
       with:
         auth-mode: oidc
         reuse-oidc-session: 'true'

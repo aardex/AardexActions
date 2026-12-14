@@ -319,7 +319,7 @@ esac
                                 env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 9)
         self.assertEqual((self.dir / 'call').read_text().strip(),
-                         f'apply -input=false -no-color -json=false -auto-approve {path}')
+                         f'apply -input=false -json -auto-approve {path}')
         self.assertNotIn('fixture-secret-output', result.stdout + result.stderr + summary.read_text())
         self.env['APPLY_STATUS'] = 'failed'
         store_module.record(self.blobs, self.env)
