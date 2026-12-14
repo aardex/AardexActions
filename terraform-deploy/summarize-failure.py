@@ -57,6 +57,8 @@ def main():
                 text = stream.read(32000).decode('utf-8', errors='replace')
             lines = categories(text) or ['Terraform did not emit a recognized diagnostic. Inspect the restricted execution context.']
         summary.write(section('Terraform diagnostics (obfuscated)', lines))
+        for line in lines:
+            print('Terraform diagnostic | ' + line)
 
 
 def dict_order(lines):
