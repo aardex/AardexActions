@@ -35,7 +35,7 @@ def check():
     assert set(inputs) == {
         'command', 'pr', 'trunk-branch', 'version-file', 'changelog-file',
         'candidate-file', 'baseline-file', 'managed-branch', 'release-name', 'tag-prefix',
-        'immutability-confirmed', 'manifest-data', 'gate-policy-sha',
+        'immutability-confirmed', 'manifest-data', 'gate-policy-sha', 'release-assets',
     }
     assert inputs['command']['required'] is True
     assert set(action['outputs']) == {'result', 'pr', 'head-sha', 'version', 'sha', 'tag', 'release-url', 'immutable'}

@@ -4,7 +4,7 @@ A small composite action replaces copied application/service release engines. Th
 
 Normal PR → merge to trunk → deterministic SemVer proposal → one managed Release PR → human approval of its exact final head → human squash merge → immutable version tag → immutable GitHub Release.
 
-Each new source release includes a validated `release-manifest.json` evidence snapshot. A small opt-in consumer policy enforces [deterministic source gates](deterministic-gates.md) before publication. Artifact/package/image publication, Azure/ACR authentication, deployment, environment promotion, prerelease channels and arbitrary shell hooks remain outside this action. EN-45 artifact promotion for container images lives in the separate [OCI release workflows](../oci-release/README.md), which feeds this action's `manifest-data`. The manifest is neither deployment authorization nor a compliance/readiness attestation; the [release and documentation standard](https://github.com/aardex/AardexTechnicalDocumentation/blob/main/standards/release-and-documentation-standard.md) owns governance.
+Each new source release includes a validated `release-manifest.json` evidence snapshot. A small opt-in consumer policy enforces [deterministic source gates](deterministic-gates.md) before publication. The action can attach [staged GitHub Release files](#github-release-attachments). Consumers retain ownership of packaging, external publication, prerelease channels and deployment. EN-45 artifact promotion for container images lives in the separate [OCI release workflows](../oci-release/README.md), which feeds this action's `manifest-data`. The [release and documentation standard](https://github.com/aardex/AardexTechnicalDocumentation/blob/main/standards/release-and-documentation-standard.md) owns governance.
 
 ## Responsibility boundaries
 
@@ -20,7 +20,8 @@ Each new source release includes a validated `release-manifest.json` evidence sn
 | Engine tests and compilation | AardexActions CI |
 | Product build tests and documentation checks | Consumer tooling; separate from shared required statuses |
 | Current version, bootstrap boundary and existing history | Consumer-owned release authority and evidence |
-| Artifact packaging and publication | Consumer delivery tooling; outside this action |
+| Artifact packaging and external publication | Consumer delivery tooling |
+| Optional GitHub Release attachments | Consumer stages exact-source bytes; shared publisher verifies and attaches them to its draft |
 | Source identities, observed GitHub controls, manifest validation/upload/integrity | Shared publisher |
 | Explicit consumer gates and approval-bound source evidence | Consumer owns producers/policy; shared engine verifies pinned identities/results |
 | Artifact/migration/dependency/SBOM/provenance declarations | Optional consumer data; no verification of product bytes or external references |
@@ -52,6 +53,7 @@ Pin **every** wrapper to the full reviewed **merged AardexActions commit SHA**. 
 | `tag-prefix` | `v` | Tag is `<prefix>X.Y.Z`; empty is allowed |
 | `immutability-confirmed` | `false` | For publish, pass `${{ vars.RELEASE_IMMUTABILITY_CONFIRMED }}`; must equal `true` |
 | `manifest-data` | Empty | Publish-only JSON containing any of `artifacts`, `migrations`, `dependencies`, `sbom`, `provenance`; at most 64 KiB, strict fields, no duplicate keys |
+| `release-assets` | Empty | Publish-only JSON containing the approved `source_sha` and a `files` map of staged filenames to SHA-256 digests |
 | `gate-policy-sha` | Empty | Exact reviewed consumer trunk commit pinning only `.release/gates.json`; identical in all wrappers, required when the policy exists |
 
 Release-file paths must be distinct repository-relative regular files using letters, digits, `_`, `.`, `/`, `-`; no absolute/traversal/empty segments, `.git*` segments, option-like segments, overlapping paths, symlinks or executable blobs. The gate policy is also read as a regular non-executable blob. Gate workflow paths identify GitHub executions; their contents are not pinned or read by the engine. Branch inputs are restricted valid Git branch names; managed branch differs from trunk. Tag prefixes use only letters, digits, `_`, `-`. No custom title types/bump mappings, candidate files, hooks or publication bypasses exist.
@@ -143,9 +145,24 @@ Consumers need no extra input for a source-only manifest. To supply artifact or 
 
 Network references require explicit HTTPS. Scheme-less references containing `@` before their first path separator are rejected as ambiguous credential data. Container digest references therefore include a registry/repository path, for example `registry.example/service@sha256:<digest>`; repository file paths remain accepted. Malformed reference diagnostics omit the supplied value.
 
-Publication validates the snapshot before mutations, creates the exact source tag and draft through the existing flow, refuses existing assets, uploads the UTF-8 deterministic JSON, and verifies the uploaded asset id/state/size plus GitHub's server-computed SHA-256 before clearing `draft`. Final readback repeats source/release identity and asset integrity checks. A missing GitHub digest blocks publication; there is no filename-only fallback. Authenticated requests use fixed GitHub API/upload hosts and reject redirects; input/API `upload_url` values are never used. The manifest's digest identifies only manifest bytes, never product bytes. GitHub's immutable-release attestation is generated after publication and is not invented as product provenance in this snapshot. See [GitHub's draft-first recommendation](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository) and [asset digest API](https://docs.github.com/en/rest/releases/assets).
+Publication validates the snapshot before mutations, creates the exact source tag and draft through the existing flow, refuses existing assets, uploads the UTF-8 deterministic JSON, and verifies the uploaded asset id/state/size plus GitHub's server-computed SHA-256 before clearing `draft`. Final readback repeats source/release identity and asset integrity checks. A missing GitHub digest blocks publication; there is no filename-only fallback. Authenticated requests use fixed GitHub API/upload hosts and reject redirects; input/API `upload_url` values are never used. The manifest's digest identifies the manifest bytes. GitHub generates the immutable-release attestation after publication. [GitHub draft-first releases](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository) · [Release asset API](https://docs.github.com/en/rest/releases/assets)
 
 Historical releases without a manifest remain valid source boundaries under the existing checks; they are never modified or recertified. A new manifest does not establish image publication, Terraform apply, runtime state, deployment approval or global release readiness. Adoption and native-token hosted proof in consumers remain necessary after shared merge.
+
+## GitHub Release attachments
+
+Use the optional `release-assets` input when an existing distribution channel serves files from GitHub Releases. First use `resolve` and build or select qualified bytes from that exact merge SHA. Keep build and test in a separate job with read-only permissions. Transfer the resulting immutable CI artifact within the trusted run and stage up to 32 regular files directly under `$RUNNER_TEMP/release-assets/` in the publish job. Pass the original release SHA and SHA-256 digests from the trusted producer. Names must be plain ASCII basenames with alphanumeric first and last characters and may include `.`, `_` and `-`. Case variants and the reserved `release-manifest.json` name are rejected. Each nonempty file must be smaller than 2 GiB.
+
+```json
+{
+  "source_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "files": {"V4.zip": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+}
+```
+
+The publisher checks the SHA and local digests before creating a tag. It uploads the manifest and the named files to its own draft and checks the expected asset set, file sizes and GitHub digests from the paginated release asset listing before and after publication. The manifest records each attachment under `artifacts` using its download address and digest. The schema's `verification: declared` value still reflects that build provenance comes from the consumer. Existing supplemental artifact declarations can coexist, provided the same download reference is declared only once.
+
+Use the existing checked release wrapper and pass `release-assets` only to its publish call. Keep publish authorization limited to trusted, reviewed workflow code. Preserve the consumer's filenames and tag compatibility when selecting the bootstrap version. Source-only and external-registry releases can omit this input.
 
 ## Version, history and bootstrap
 
@@ -175,7 +192,7 @@ No historical release reconstruction, Azure setup or artifact publisher is a pre
 | Tag only / Release only | Block; human reconciliation required |
 | Wrong tag SHA / conflicting version | Block; never move/delete evidence automatically |
 | Draft, prerelease, mutable or conflicting Release | Block; human reconciliation required |
-| Draft with missing/corrupt/conflicting manifest or failed upload | Block; preserve draft/tag/assets for human reconciliation |
+| Draft with missing, corrupt or conflicting manifest/attachments, or failed upload | Preserve draft, tag and assets for human reconciliation |
 | Publication/readback fails after clearing draft | Report failure; release may already be immutable; do not retry or overwrite assets |
 | Both correct immutable identities | Next proposal uses the actual first-parent release merge as boundary |
 | Any existing identity during publish | Reject duplicate/partial retry before creating anything |

@@ -16,8 +16,18 @@ sys.path.insert(0, str(ROOT))
 import release as r
 
 
+def tool_environment():
+    # Only operating-system tool lookup and temporary directory settings are inherited.
+    return {name: os.environ[name] for name in ('PATH', 'TMPDIR', 'TMP', 'TEMP') if name in os.environ}
+
+
+def git_fixture_environment():
+    return dict(tool_environment(), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1',
+                GIT_ALLOW_PROTOCOL='file')
+
+
 def cmd(*args, data=None):
-    return subprocess.check_output(args, input=data, text=True).strip()
+    return subprocess.check_output(args, input=data, text=True, env=git_fixture_environment()).strip()
 
 
 class FakeGitHub:
@@ -33,6 +43,7 @@ class FakeGitHub:
         self.trees = {}
         self.immutable = True
         self.assets = {}
+        self.asset_list_reads = []
         self.manifest_payload = None
 
     def pages(self, path, key=None):
@@ -48,7 +59,10 @@ class FakeGitHub:
             assert key == 'check_runs'
             return []
         if path.startswith('/releases/') and path.endswith('/assets'):
-            return list(self.assets.values())
+            release_id = int(path.split('/')[2])
+            record = next(record for record in self.records.values() if record['id'] == release_id)
+            self.asset_list_reads.append(record['draft'])
+            return [asset.copy() for asset in self.assets.values()]
         if path.startswith('/commits/'):
             sha = path.split('/')[2]
             return [p for p in self.prs if p.get('merge_commit_sha') == sha]
@@ -66,6 +80,17 @@ class FakeGitHub:
         self.mutations.append(('upload-manifest', 'POST', None))
         return asset
 
+    def upload_asset(self, release_id, name, payload, size):
+        assert self.records[next(iter(self.records))]['draft'] is True
+        data = payload.read()
+        assert len(data) == size
+        asset_id = 10 + len(self.assets)
+        asset = {'id': asset_id, 'name': name, 'state': 'uploaded', 'size': size,
+                 'digest': 'sha256:' + hashlib.sha256(data).hexdigest()}
+        self.assets[asset_id] = asset
+        self.mutations.append(('upload-' + name, 'POST', None))
+        return asset
+
     def pr(self, number):
         return next(p for p in self.prs if p['number'] == number)
 
@@ -81,8 +106,6 @@ class FakeGitHub:
             return {'id': 100, 'run_attempt': 1, 'head_sha': r.git('rev-parse', self.config.trunk),
                     'path': '.github/workflows/release.yml',
                     'repository': {'full_name': self.repo}, 'status': 'in_progress', 'conclusion': None}
-        if path.startswith('/releases/assets/'):
-            return self.assets[int(path.rsplit('/', 1)[1])]
         if path == '/branches/' + r.quote(self.config.trunk, safe=''):
             return {'commit': {'sha': r.git('rev-parse', self.config.trunk)}}
         if path.startswith('/git/ref/tags/'):
@@ -90,11 +113,12 @@ class FakeGitHub:
         if path.startswith('/releases/tags/'):
             return self.records.get(path.rsplit('/', 1)[1])
         if path == '/git/ref/heads/' + self.config.branch:
-            result = subprocess.run(['git', 'rev-parse', '--verify', self.config.branch], capture_output=True, text=True)
+            result = subprocess.run(['git', 'rev-parse', '--verify', self.config.branch],
+                                    env=git_fixture_environment(), capture_output=True, text=True)
             return {'object': {'sha': result.stdout.strip()}} if result.returncode == 0 else None
         if path == '/git/trees':
             with tempfile.TemporaryDirectory() as temp:
-                env = dict(os.environ, GIT_INDEX_FILE=temp + '/index')
+                env = dict(git_fixture_environment(), GIT_INDEX_FILE=temp + '/index')
                 subprocess.run(['git', 'read-tree', data['base_tree']], env=env, check=True)
                 for entry in data['tree']:
                     blob = cmd('git', 'hash-object', '-w', '--stdin', data=entry['content'])
@@ -119,7 +143,8 @@ class FakeGitHub:
         if path == '/git/refs/heads/' + self.config.branch:
             assert data['force'] is False
             old = r.git('rev-parse', self.config.branch)
-            subprocess.run(['git', 'merge-base', '--is-ancestor', old, data['sha']], check=True)
+            subprocess.run(['git', 'merge-base', '--is-ancestor', old, data['sha']],
+                           env=git_fixture_environment(), check=True)
             cmd('git', 'update-ref', 'refs/heads/' + self.config.branch, data['sha'])
             return {}
         if path == '/releases':
@@ -164,14 +189,11 @@ class Fixture(unittest.TestCase):
         self.opener = patch.object(r.urllib.request.OpenerDirector, 'open', side_effect=AssertionError('Network forbidden in fixture'))
         self.opener.start()
         self.addCleanup(self.opener.stop)
-        clean_env = {k: v for k, v in os.environ.items() if k not in
-                     ('GH_TOKEN', 'GITHUB_TOKEN', 'GITHUB_OUTPUT') and not k.startswith('RELEASE_')}
-        clean_env.update(RELEASE_IMMUTABILITY_CONFIRMED='true', GIT_CONFIG_GLOBAL='/dev/null',
-                         GIT_CONFIG_NOSYSTEM='1', GITHUB_RUN_ID='100', GITHUB_RUN_ATTEMPT='1',
-                         GITHUB_WORKFLOW_REF='example/service/.github/workflows/release.yml@refs/heads/main',
-                         GITHUB_WORKFLOW_SHA='a' * 40)
-        self.env = patch.dict(os.environ, clean_env, clear=True)
-        self.env.start()
+        environment = dict(git_fixture_environment(), RELEASE_IMMUTABILITY_CONFIRMED='true',
+                           GITHUB_RUN_ID='100', GITHUB_RUN_ATTEMPT='1',
+                           GITHUB_WORKFLOW_REF='example/service/.github/workflows/release.yml@refs/heads/main',
+                           GITHUB_WORKFLOW_SHA='a' * 40)
+        self.enterContext(patch.dict(os.environ, environment, clear=True))
         self.temp = tempfile.TemporaryDirectory()
         self.old = os.getcwd()
         os.chdir(self.temp.name)
@@ -195,7 +217,6 @@ class Fixture(unittest.TestCase):
     def tearDown(self):
         os.chdir(self.old)
         self.temp.cleanup()
-        self.env.stop()
 
     def change(self, title):
         Path('source.txt').write_text(title + str(len(self.api.prs)))
@@ -524,6 +545,83 @@ class Fixture(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Duplicate Git tag'):
             r.publish(self.api, p['number'])
 
+    def stage_release_assets(self, sha, files):
+        runner_temp = Path(self.temp.name, 'runner')
+        stage = runner_temp / 'release-assets'
+        stage.mkdir(parents=True)
+        digests = {name: 'sha256:' + hashlib.sha256(data).hexdigest() for name, data in files.items()}
+        for name, data in files.items():
+            (stage / name).write_bytes(data)
+        self.enterContext(patch.dict(os.environ, {'RUNNER_TEMP': str(runner_temp), 'RELEASE_ASSETS': json.dumps(
+            {'source_sha': sha, 'files': digests})}))
+        return stage, digests
+
+    def test_release_attaches_exact_assets_before_finalizing(self):
+        p, sha = self.pending_publication()
+        _, digests = self.stage_release_assets(sha, {'V4.zip': b'fixture archive', 'checksums.sha256': b'fixture checksum'})
+        self.api.mutations.clear()
+        r.publish(self.api, p['number'])
+        self.assertEqual(['/git/refs', '/releases', 'upload-manifest', 'upload-V4.zip',
+                          'upload-checksums.sha256', '/releases/1'], [op for op, _, _ in self.api.mutations])
+        self.assertEqual({'release-manifest.json', *digests}, {asset['name'] for asset in self.api.assets.values()})
+        self.assertEqual([True, True, False], self.api.asset_list_reads)
+        items = json.loads(self.api.manifest_payload)['artifacts']['items']
+        self.assertEqual([
+            {'type': 'binary', 'reference': f'https://github.com/example/service/releases/download/v1.0.1/{name}',
+             'digest': digests[name], 'release_sha': sha, 'verification': 'declared'}
+            for name in sorted(digests)
+        ], items)
+
+    def test_wrong_local_asset_digest_blocks_before_any_mutation(self):
+        p, sha = self.pending_publication()
+        stage, _ = self.stage_release_assets(sha, {'V4.zip': b'fixture archive'})
+        (stage / 'V4.zip').write_bytes(b'changed archive')
+        self.api.mutations.clear()
+        with self.assertRaisesRegex(ValueError, 'Release asset digest mismatch'):
+            r.publish(self.api, p['number'])
+        self.assertFalse(self.api.mutations)
+
+    def test_invalid_asset_identity_blocks_before_any_mutation(self):
+        p, sha = self.pending_publication()
+        stage, digests = self.stage_release_assets(sha, {'V4.zip': b'fixture archive'})
+        digest = digests['V4.zip']
+        self.api.mutations.clear()
+        cases = [
+            ({'source_sha': 'b' * 40, 'files': digests}, 'exact approved release SHA'),
+            ({'source_sha': sha, 'files': {'../V4.zip': digest}}, 'Invalid release asset filename'),
+            ({'source_sha': sha, 'files': {'Release-Manifest.json': digest}}, 'reserved release asset name'),
+            ({'source_sha': sha, 'files': {'V4.zip': digest, 'v4.zip': digest}}, 'Duplicate or reserved'),
+        ]
+        for spec, error in cases:
+            with self.subTest(error=error), patch.dict(os.environ, RELEASE_ASSETS=json.dumps(spec)):
+                with self.assertRaisesRegex(ValueError, error):
+                    r.publish(self.api, p['number'])
+        (stage / 'V4.zip').rename(stage / 'actual.zip')
+        (stage / 'V4.zip').symlink_to(stage / 'actual.zip')
+        with self.assertRaisesRegex(ValueError, 'Cannot read staged release assets'):
+            r.publish(self.api, p['number'])
+        self.assertFalse(self.api.mutations)
+
+    def test_bad_release_asset_readback_keeps_draft(self):
+        p, sha = self.pending_publication()
+        self.stage_release_assets(sha, {'V4.zip': b'fixture archive'})
+        original = self.api.pages
+
+        def incorrect_listed_digest(path, key=None):
+            rows = original(path, key)
+            if path == '/releases/1/assets':
+                for asset in rows:
+                    if asset['name'] == 'V4.zip':
+                        asset['digest'] = None
+            return rows
+
+        with patch.object(self.api, 'pages', side_effect=incorrect_listed_digest):
+            with self.assertRaisesRegex(ValueError, 'asset integrity mismatch'):
+                r.publish(self.api, p['number'])
+        self.assertTrue(self.api.records['v1.0.1']['draft'])
+        with self.assertRaisesRegex(ValueError, 'Duplicate Git tag'):
+            r.publish(self.api, p['number'])
+
     def test_published_identity_readback_must_agree(self):
         p, _ = self.pending_publication()
         original = self.api.request
@@ -848,11 +946,24 @@ class Configuration(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     r.Config(**config)
 
+    def test_git_fixture_environment_drops_ambient_credentials_and_configuration(self):
+        tool_settings = {'PATH': '/fixture/bin', 'TMPDIR': '/fixture/tmp',
+                         'TMP': '/fixture/tmp', 'TEMP': '/fixture/tmp'}
+        ignored_names = ('GH_TOKEN', 'GITHUB_TOKEN', 'NODE_AUTH_TOKEN', 'PAT_TOKEN',
+                         'OP_SERVICE_ACCOUNT_TOKEN', 'AZURE_CLIENT_SECRET', 'GIT_CONFIG_COUNT',
+                         'GIT_CONFIG_VALUE_0', 'HTTPS_PROXY', 'PYTHONPATH', 'FUTURE_CREDENTIAL')
+        ambient = dict.fromkeys(ignored_names, 'synthetic-ambient-marker')
+        with patch.dict(os.environ, {**tool_settings, **ambient}, clear=True), \
+             patch.object(subprocess, 'check_output', return_value='fixture') as git:
+            self.assertEqual(tool_settings, tool_environment())
+            self.assertEqual('fixture', cmd('git', '--version'))
+        self.assertEqual(dict(tool_settings, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1',
+                              GIT_ALLOW_PROTOCOL='file'), git.call_args.kwargs['env'])
+
     def test_isolated_python_ignores_consumer_module_shadowing(self):
         with tempfile.TemporaryDirectory() as temp:
             Path(temp, 'json.py').write_text("raise RuntimeError('UNTRUSTED_MODULE_EXECUTED')\n")
-            env = {k: v for k, v in os.environ.items() if not k.startswith('RELEASE_')}
-            env['RELEASE_VERSION_FILE'] = '../invalid'
+            env = dict(tool_environment(), RELEASE_VERSION_FILE='../invalid')
             result = subprocess.run([sys.executable, '-I', str(ROOT / 'release.py'), 'validate-pr', '--pr', '99'],
                                     cwd=temp, env=env, capture_output=True, text=True)
             self.assertEqual(1, result.returncode)
@@ -861,7 +972,9 @@ class Configuration(unittest.TestCase):
 
     def test_api_errors_never_log_token_or_response(self):
         env = {'GITHUB_REPOSITORY': 'example/service', 'GH_TOKEN': 'fixture-secret-value'}
-        with patch.dict(os.environ, env):
+        with patch.dict(os.environ, {'NODE_AUTH_TOKEN': 'synthetic-ambient-marker'}, clear=True), \
+             patch.dict(os.environ, env, clear=True):
+            self.assertNotIn('NODE_AUTH_TOKEN', os.environ)
             api = r.GitHub()
             errors = [r.urllib.error.HTTPError(api.root, 403, 'fixture-secret-value', {}, None),
                       r.urllib.error.URLError('fixture-secret-value')]
@@ -873,8 +986,32 @@ class Configuration(unittest.TestCase):
                 if isinstance(error, r.urllib.error.HTTPError):
                     error.close()
 
+    def test_binary_upload_uses_fixed_github_host_and_explicit_length(self):
+        with patch.dict(os.environ, {'GITHUB_REPOSITORY': 'example/service',
+                                     'GH_TOKEN': 'fixture-secret-value'}, clear=True):
+            api = r.GitHub()
+            payload = io.BytesIO(b'fixture')
+            with patch.object(r.urllib.request.OpenerDirector, 'open') as request:
+                request.return_value.__enter__.return_value.read.return_value = b'{"id": 67}'
+                self.assertEqual({'id': 67}, api.upload_asset(13, '14.0.2.zip', payload, 7))
+                req = request.call_args.args[0]
+                self.assertEqual('POST', req.get_method())
+                self.assertEqual('https://uploads.github.com/repos/example/service/releases/13/assets?name=14.0.2.zip',
+                                 req.full_url)
+                self.assertIs(payload, req.data)
+                self.assertEqual('7', req.get_header('Content-length'))
+                self.assertEqual('application/octet-stream', req.get_header('Content-type'))
+                for url in ('https://uploads.github.com.evil.invalid/repos/example/service/releases/13/assets?name=V4.zip',
+                            'https://uploads.github.com/repos/example/other/releases/13/assets?name=V4.zip',
+                            'https://uploads.github.com/repos/example/service/releases/13/assets?name=V4.zip&other=1'):
+                    with self.assertRaisesRegex(ValueError, 'Untrusted authenticated URL'):
+                        api.json_request(url, 'POST', payload, size=7)
+                request.assert_called_once()
+
     def test_fetch_credentials_are_not_command_arguments_or_persistent(self):
-        with patch.dict(os.environ, {'GITHUB_REPOSITORY': 'example/service', 'GH_TOKEN': 'fixture-secret-value'}):
+        fixture_env = {'GITHUB_REPOSITORY': 'example/service', 'GH_TOKEN': 'fixture-secret-value',
+                       'GIT_CONFIG_VALUE_0': 'fixture-parent-config'}
+        with patch.dict(os.environ, fixture_env, clear=True):
             api = r.GitHub()
             with patch.object(r, 'git', return_value='https://github.com/example/service.git'), \
                  patch.object(r.subprocess, 'run') as run:
@@ -883,7 +1020,7 @@ class Configuration(unittest.TestCase):
             env = run.call_args.kwargs['env']
             self.assertNotIn('fixture-secret-value', ' '.join(args))
             self.assertEqual('http.https://github.com/.extraheader', env['GIT_CONFIG_KEY_0'])
-            self.assertNotIn('GIT_CONFIG_VALUE_0', os.environ)
+            self.assertEqual('fixture-parent-config', os.environ.get('GIT_CONFIG_VALUE_0'))
             self.assertEqual(subprocess.DEVNULL, run.call_args.kwargs['stderr'])
 
 

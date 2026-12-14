@@ -140,17 +140,13 @@ class ManifestPublication(unittest.TestCase):
     def test_upload_and_digest_verification_before_publication_and_after(self):
         _, sha, p = self.prepare()
         original = self.api.request
-        events = []
         def request(path, method='GET', data=None, missing=False):
-            if path == '/releases/assets/10':
-                events.append('verify')
             if method == 'PATCH' and data == {'draft': False}:
-                self.assertEqual(['verify'], events)
-                events.append('publish')
+                self.assertEqual([True, True], self.api.asset_list_reads)
             return original(path, method, data, missing)
         with patch.object(self.api, 'request', side_effect=request):
             r.publish(self.api, p['number'])
-        self.assertEqual(['verify', 'publish', 'verify'], events)
+        self.assertEqual([True, True, False], self.api.asset_list_reads)
         document = json.loads(self.api.manifest_payload)
         self.assertEqual(sha, document['release']['sha'])
         self.assertNotIn('release-manifest.json', self.api.config.files)
@@ -255,6 +251,10 @@ class ManifestPublication(unittest.TestCase):
 
 
 class ManifestTransport(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, {'GITHUB_REPOSITORY': 'example/service',
+                                                  'GH_TOKEN': 'fake-token'}, clear=True))
+
     def test_safe_registry_digest_paths_and_https_references_remain_valid(self):
         for ref in ['example.azurecr.io/service@sha256:' + 'f' * 64,
                     'localhost:5000/service@sha256:' + 'f' * 64,
@@ -275,8 +275,7 @@ class ManifestTransport(unittest.TestCase):
                 self.assertNotIn('fixture-secret', str(caught.exception))
 
     def test_input_urls_never_receive_credentials(self):
-        with patch.dict(os.environ, {'GITHUB_REPOSITORY': 'example/service', 'GH_TOKEN': 'fake-token'}):
-            api = r.GitHub()
+        api = r.GitHub()
         for url in ['https://evil.test/upload', 'https://api.github.com/repos/example/service.evil/statuses',
                     'https://uploads.github.com@evil.test/repos/example/service/releases/42/assets?name=release-manifest.json']:
             with self.subTest(url=url), patch.object(r.urllib.request.OpenerDirector, 'open') as request:
@@ -284,8 +283,7 @@ class ManifestTransport(unittest.TestCase):
                     api.json_request(url, 'POST', b'{}')
                 request.assert_not_called()
     def test_upload_uses_fixed_github_host_and_native_token(self):
-        with patch.dict(os.environ, {'GITHUB_REPOSITORY': 'example/service', 'GH_TOKEN': 'fake-token'}):
-            api = r.GitHub()
+        api = r.GitHub()
         response = unittest.mock.MagicMock()
         response.__enter__.return_value.read.return_value = b'{"id":10}'
         with patch.object(r.urllib.request.OpenerDirector, 'open', return_value=response) as request:
@@ -301,8 +299,7 @@ class ManifestTransport(unittest.TestCase):
         self.assertIsNone(handler.redirect_request(request, None, 302, 'Found', {}, 'https://evil.test/file'))
 
     def test_check_pagination_preserves_response_envelope(self):
-        with patch.dict(os.environ, {'GITHUB_REPOSITORY': 'example/service', 'GH_TOKEN': 'fake-token'}):
-            api = r.GitHub()
+        api = r.GitHub()
         with patch.object(api, 'request', side_effect=[{'check_runs': list(range(100))}, {'check_runs': [100]}]) as read:
             self.assertEqual(list(range(101)), api.pages('/commits/' + 'a' * 40 + '/check-runs?filter=all', key='check_runs'))
         self.assertTrue(read.call_args.args[0].endswith('&per_page=100&page=2'))

@@ -1,7 +1,6 @@
 name: Release management CI
 on:
   pull_request:
-    paths: [release-management/**, .github/workflows/release-management.yml, README.md, docs/development.md]
   push:
     branches: [main]
     paths: [release-management/**, .github/workflows/release-management.yml, README.md, docs/development.md]
