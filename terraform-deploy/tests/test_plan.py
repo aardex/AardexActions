@@ -369,7 +369,7 @@ esac
             step = MANIFEST.split(f'    - name: {name}\n', 1)[1].split('\n    - name:', 1)[0]
             self.assertIn("inputs.execution-mode != 'reviewed-apply'", step)
         self.assertIn("inputs.execution-mode == 'legacy' && steps.plan.outcome", MANIFEST)
-        self.assertIn('terraform-apply-saved@b47008ab316609f3287f43e5a8c3ca617ff761e7', MANIFEST)
+        self.assertIn('terraform-apply-saved@6157723450d0adf52ea7710e4235c2d552ba05b8', MANIFEST)
         self.assertIn('apply-summary-mode: ${{ inputs.apply-summary-mode }}', MANIFEST)
         self.assertIn('ref: ${{ steps.reviewed_plan.outputs.commit }}', MANIFEST)
         self.assertIn('plan-sha256: ${{ steps.reviewed_plan.outputs.sha256 }}', MANIFEST)
