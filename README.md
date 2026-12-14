@@ -4,6 +4,8 @@ Reusable composite GitHub Actions for CI/CD in consumer repositories: Terraform 
 
 The GitHub organization in the action references is `aardex`; this repository does not identify a named maintainer, escalation owner or approval authority. Confirm ownership and access with the organization maintainers rather than assuming a contact from a commit or token name.
 
+For the end-to-end developer workflow, see the [Developer Golden Path guide](https://github.com/aardex/AardexTechnicalDocumentation/blob/main/docs/how-to/developer-golden-path.md).
+
 ## Actions
 
 | Area | Action directories |
