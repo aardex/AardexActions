@@ -57,7 +57,7 @@ esac
                          SUMMARY_SCRIPT=str(ACTION / 'summarize-plan.sh'))
 
     def write_plan(self, actions):
-        changes = [{'address': 'module.secret["customer-password"]', 'change': {'actions': a,
+        changes = [{'address': 'module.customer["customer-password"].terraform_data.example', 'change': {'actions': a,
                     'before': {'password': 'BEFORE-SECRET'}, 'after': {'token': 'AFTER-SECRET'}}}
                    for a in actions]
         self.payload.write_text(json.dumps({'format_version': '1.2', 'resource_changes': changes,
@@ -68,7 +68,8 @@ esac
     def test_counts_and_sensitive_values(self):
         self.write_plan([['no-op'], ['read'], ['create'], ['update'], ['delete'],
                          ['delete', 'create'], ['create', 'delete']])
-        result = self.summarize()
+        result = self.bash('bash "$SUMMARY_SCRIPT"', PLAN_SUMMARY_MODE='counts-only',
+                           SUMMARY_SCRIPT=str(ACTION / 'summarize-plan.sh'))
         self.assertEqual(result.returncode, 0)
         summary = self.summary.read_text()
         for label, count in [('create', 1), ('update', 1), ('delete', 1), ('replace', 2)]:
@@ -80,7 +81,7 @@ esac
         self.write_plan([['delete']] * 3 + [['forget']] * 4 + [['delete', 'create']])
         outputs = self.root / 'outputs'
         result = self.bash('bash "$SUMMARY_SCRIPT"', SUMMARY_SCRIPT=str(ACTION / 'summarize-plan.sh'),
-                           GITHUB_OUTPUT=str(outputs))
+                           GITHUB_OUTPUT=str(outputs), PLAN_SUMMARY_MODE='counts-only')
         self.assertEqual(result.returncode, 0)
         summary = self.summary.read_text()
         for label, count in [('create', 0), ('update', 0), ('delete', 3), ('replace', 1), ('forget', 4)]:
@@ -106,28 +107,33 @@ esac
         self.assertIn('secure publication stopped', review.stderr)
         self.assertNotIn('SECRET', self.summary.read_text() + result.stdout + result.stderr)
 
-    def test_human_summary_is_opt_in_escaped_and_follows_counts(self):
+    def test_default_summary_shows_change_shape_and_obfuscates_all_values(self):
         self.write_plan([['create']])
-        self.human_payload.write_text('public = "visible"\nunmarked = "EXAMPLE-UNMARKED"\nsecret = (sensitive value)\n</code></pre><script>unsafe & markup</script>\n')
-        default = self.summarize()
-        self.assertEqual(default.returncode, 0)
-        self.assertNotIn('public =', self.summary.read_text())
-        self.assertNotIn('show -no-color', self.calls.read_text())
-        self.summary.unlink()
-        result = self.bash('bash "$SUMMARY_SCRIPT"', PLAN_SUMMARY_MODE='human-readable',
-                           SUMMARY_SCRIPT=str(ACTION / 'summarize-plan.sh'))
+        result = self.summarize()
         self.assertEqual(result.returncode, 0)
-        summary = self.summary.read_text()
-        self.assertLess(summary.index('| create | 1 |'), summary.index('<details>'))
-        self.assertIn('public = "visible"', summary)
-        self.assertIn('(sensitive value)', summary)
-        # Unmarked values are intentionally visible in opt-in mode.
-        self.assertIn('EXAMPLE-UNMARKED', summary)
-        self.assertEqual(list(self.root.glob('terraform-summary.*')), [])
-        self.assertIn('&lt;/code&gt;&lt;/pre&gt;&lt;script&gt;unsafe &amp; markup&lt;/script&gt;', summary)
-        self.assertNotIn('<script>', summary)
-        self.assertIn('show -no-color tfplan.tfplan', self.calls.read_text())
-        self.assertNotIn('SHOW-SECRET', result.stdout + result.stderr + summary)
+        visible = self.summary.read_text() + result.stdout + result.stderr
+        self.assertIn('create: module.customer[…].terraform_data.example', visible)
+        self.assertIn('attributes: password, token (values obfuscated)', visible)
+        self.assertNotIn('customer-password', visible)
+        self.assertNotIn('SECRET', visible)
+        self.assertNotIn('show -no-color', self.calls.read_text())
+
+    def test_state_only_move_and_import_obfuscate_indices_and_ids(self):
+        self.write_plan([])
+        plan = json.loads(self.payload.read_text())
+        plan['resource_changes'] = [
+            {'address': 'terraform_data.new["sensitive-index"]', 'previous_address': 'terraform_data.old',
+             'change': {'actions': ['no-op']}},
+            {'address': 'terraform_data.imported', 'change': {'actions': ['no-op'],
+                                                              'importing': {'id': 'private-origin'}}},
+        ]
+        self.payload.write_text(json.dumps(plan))
+        self.assertEqual(self.summarize().returncode, 0)
+        output = self.summary.read_text()
+        self.assertIn('terraform_data.new[…] | moved from terraform_data.old', output)
+        self.assertIn('terraform_data.imported | import (ID obfuscated)', output)
+        self.assertNotIn('sensitive-index', output)
+        self.assertNotIn('private-origin', output)
 
     def test_human_mode_missing_or_failed_plan_does_not_call_show(self):
         for outcome, exists in [('failure', True), ('success', False)]:
@@ -141,48 +147,17 @@ esac
             self.assertFalse(self.calls.exists())
             self.assertNotIn('<details>', self.summary.read_text())
 
-    def test_human_mode_oversized_or_failed_show_keeps_counts(self):
-        self.write_plan([['update']])
-        self.human_payload.write_text('x' * 180001)
-        result = self.bash('bash "$SUMMARY_SCRIPT"', PLAN_SUMMARY_MODE='human-readable',
-                           SUMMARY_SCRIPT=str(ACTION / 'summarize-plan.sh'))
-        self.assertEqual(result.returncode, 0)
-        self.assertIn('| update | 1 |', self.summary.read_text())
-        self.assertIn('truncated', self.summary.read_text())
-        self.assertIn('<details>', self.summary.read_text())
-        self.assertIn('excerpt truncated at 180000 bytes', self.summary.read_text())
-        self.assertLess(self.summary.stat().st_size, 1048576)
-        self.summary.unlink()
-        self.human_payload.write_text('confidential but incomplete')
-        result = self.bash('bash "$SUMMARY_SCRIPT"', PLAN_SUMMARY_MODE='human-readable', HUMAN_SHOW_EXIT='9',
-                           SUMMARY_SCRIPT=str(ACTION / 'summarize-plan.sh'))
-        self.assertEqual(result.returncode, 0)
-        self.assertIn('| update | 1 |', self.summary.read_text())
-        self.assertIn('Human-readable plan unavailable', self.summary.read_text())
-        self.assertNotIn('confidential', self.summary.read_text() + result.stdout + result.stderr)
-        self.assertNotIn('SHOW-SECRET', result.stdout + result.stderr + self.summary.read_text())
-        self.assertEqual(list(self.root.glob('terraform-summary.*')), [])
-
-    def test_human_mode_truncation_tolerates_terraform_sigpipe(self):
-        self.write_plan([])
-        self.human_payload.write_text('x' * 180001)
-        result = self.bash('bash "$SUMMARY_SCRIPT"', PLAN_SUMMARY_MODE='human-readable',
-                           HUMAN_SHOW_EXIT='141',
-                           SUMMARY_SCRIPT=str(ACTION / 'summarize-plan.sh'))
+    def test_oversized_plan_keeps_counts_and_bounds_details(self):
+        self.write_plan([['update']] * 4000)
+        result = self.summarize()
         self.assertEqual(result.returncode, 0)
         summary = self.summary.read_text()
-        self.assertIn('<details>', summary)
-        self.assertIn('truncated at 180000 bytes', summary)
+        self.assertIn('| update | 4000 |', summary)
+        self.assertIn('excerpt truncated', summary)
         self.assertLess(self.summary.stat().st_size, 1048576)
+        self.assertNotIn('SECRET', summary)
 
-    def test_largest_allowed_escaped_output_fits_summary(self):
-        self.write_plan([])
-        self.human_payload.write_text('&' * 180000)
-        result = self.bash('bash "$SUMMARY_SCRIPT"', PLAN_SUMMARY_MODE='human-readable',
-                           SUMMARY_SCRIPT=str(ACTION / 'summarize-plan.sh'))
-        self.assertEqual(result.returncode, 0)
-        self.assertIn('<details>', self.summary.read_text())
-        self.assertLess(self.summary.stat().st_size, 1048576)
+
 
     def test_readiness_flags_reflect_summary_generation(self):
         self.write_plan([])
@@ -194,26 +169,31 @@ esac
         self.assertIn('counts-ready=true', outputs.read_text())
         self.assertIn('human-ready=true', outputs.read_text())
         outputs.unlink()
-        self.human_payload.write_text('x' * 180001)
-        result = self.bash('bash "$SUMMARY_SCRIPT"', PLAN_SUMMARY_MODE='human-readable',
-                           SUMMARY_SCRIPT=str(ACTION / 'summarize-plan.sh'), GITHUB_OUTPUT=str(outputs))
-        self.assertEqual(result.returncode, 0)
-        self.assertIn('counts-ready=true', outputs.read_text())
-        self.assertIn('human-ready=true', outputs.read_text())
 
-    def test_failed_human_renderer_does_not_set_ready_flag(self):
-        self.write_plan([])
-        self.human_payload.write_text('synthetic plan')
+    def test_truncated_review_allows_secure_publication(self):
+        self.write_plan([['update']] * 4000)
+        plan = self.root / 'tfplan.tfplan'
+        plan.write_bytes(b'intact synthetic saved plan')
+        self.human_payload.write_text('x' * 180001)
         outputs = self.root / 'outputs'
-        renderer = self.root / 'bin/sed'
-        renderer.write_text('#!/usr/bin/env bash\nprintf partial\nexit 1\n')
-        renderer.chmod(0o755)
         result = self.bash('bash "$SUMMARY_SCRIPT"', PLAN_SUMMARY_MODE='human-readable',
                            SUMMARY_SCRIPT=str(ACTION / 'summarize-plan.sh'), GITHUB_OUTPUT=str(outputs))
         self.assertEqual(result.returncode, 0)
-        self.assertIn('counts-ready=true', outputs.read_text())
-        self.assertNotIn('human-ready=true', outputs.read_text())
-        self.assertNotIn('</details>', self.summary.read_text())
+        self.assertIn('excerpt truncated', self.summary.read_text())
+        ready = dict(line.split('=', 1) for line in outputs.read_text().splitlines())
+        review = self.bash(run_block('Check secure plan review summary'), SUMMARY_MODE='human-readable',
+                           COUNTS_READY=ready.get('counts-ready', ''), HUMAN_READY=ready.get('human-ready', ''))
+        self.assertEqual(review.returncode, 0, review.stderr)
+        self.assertEqual(plan.read_bytes(), b'intact synthetic saved plan')
+
+    def test_valid_json_followed_by_terraform_failure_does_not_set_ready(self):
+        self.write_plan([])
+        outputs = self.root / 'outputs'
+        result = self.bash('bash "$SUMMARY_SCRIPT"', SHOW_EXIT='9',
+                           SUMMARY_SCRIPT=str(ACTION / 'summarize-plan.sh'), GITHUB_OUTPUT=str(outputs))
+        self.assertEqual(result.returncode, 0)
+        self.assertFalse(outputs.exists())
+        self.assertIn('could not be summarized', self.summary.read_text())
 
     def test_failed_summary_write_never_sets_ready_flags(self):
         self.write_plan([])
@@ -259,7 +239,7 @@ esac
             self.assertIn('could not be summarized', self.summary.read_text())
             self.assertNotIn('SECRET', self.summary.read_text() + result.stdout + result.stderr)
 
-    def test_failure_diagnostics_expose_stderr_only_in_summary(self):
+    def test_failed_stages_expose_only_fixed_diagnostics(self):
         cases = [
             ('Terraform Init', 'init', {'STAGE_EXIT': '13'}, 13),
             ('Terraform Validate', 'validate', {'STAGE_EXIT': '13'}, 13),
@@ -275,37 +255,53 @@ esac
                 self.assertIn(f'Terraform {stage} failed', summary)
                 self.assertIn(f'exit status {status}', summary.lower())
                 self.assertIn(f'Terraform {stage} failed', result.stdout + result.stderr)
-                self.assertNotIn('SECRET', result.stdout + result.stderr)
-                self.assertNotIn('secret.example', result.stdout + result.stderr)
+                visible = summary + result.stdout + result.stderr
+                self.assertNotIn('SECRET', visible)
+                self.assertNotIn('secret.example', visible)
+                self.assertNotIn('plan diagnostic', visible)
+                self.assertIn('<details>', summary)
                 if stage == 'apply':
                     self.assertIn('partial', summary.lower())
                     self.assertIn('retry', summary.lower())
-                    self.assertNotIn('SECRET', summary)
-                    self.assertNotIn('<details>', summary)
-                else:
-                    self.assertIn('<details>', summary)
-                    self.assertIn('</details>', summary)
-                    if stage == 'plan':
-                        self.assertIn('plan diagnostic &lt;failure&gt; &amp; details', summary)
-                        self.assertNotIn('PLAN-SECRET', summary)
-                    else:
-                        self.assertIn('STDERR-SECRET', summary)
-                        self.assertNotIn(f'{stage}-SECRET', summary)
 
-    def test_failure_diagnostic_is_bounded_and_escaped(self):
+    def test_large_failure_diagnostic_stays_on_runner(self):
         fake = self.root / 'bin/terraform'
         fake.write_text("#!/usr/bin/env python3\nimport sys\nsys.stderr.write('old-marker' + '&' * 40000 + '</code><script>')\nsys.exit(23)\n")
         result = self.bash(run_block('Terraform Plan'))
         self.assertEqual(result.returncode, 23)
         summary = self.summary.read_text()
-        self.assertIn('truncated', summary.lower())
         self.assertNotIn('old-marker', summary)
-        self.assertIn('&lt;/code&gt;&lt;script&gt;', summary)
-        self.assertLess(len(summary.encode()), 200000)
-        self.assertNotIn('old-marker', result.stdout + result.stderr)
+        self.assertIn('Terraform did not emit a recognized diagnostic', summary)
+        self.assertLess(len(summary.encode()), 1024)
+        visible = summary + result.stdout + result.stderr
+        self.assertNotIn('&lt;/code&gt;&lt;script&gt;', visible)
+        self.assertNotIn('</code><script>', visible)
+        self.assertNotIn('old-marker', visible)
+
+    def test_human_readable_failure_keeps_category_address_and_location(self):
+        event = {'type': 'diagnostic', 'diagnostic': {
+            'severity': 'error', 'summary': 'Provider included PRIVATE-JSON',
+            'detail': 'StatusCode=403 AuthorizationFailed with arbitrary provider payload',
+            'address': 'module.customer["private-index"].terraform_data.example',
+            'range': {'filename': 'main.tf', 'start': {'line': 12, 'column': 2}},
+            'snippet': {'code': 'private-source'}}}
+        fake = self.root / 'bin/terraform'
+        fake.write_text('#!/usr/bin/env python3\nprint(' + repr(json.dumps(event)) + ')\nraise SystemExit(23)\n')
+        for name in ('Terraform Init', 'Terraform Validate', 'Terraform Plan', 'Terraform Apply (opt-in)'):
+            with self.subTest(step=name):
+                self.summary.unlink(missing_ok=True)
+                result = self.bash(run_block(name))
+                self.assertEqual(result.returncode, 23)
+                visible = self.summary.read_text() + result.stdout + result.stderr
+                for text in ('Azure authorization denied', 'HTTP 403', 'main.tf:12:2',
+                             'module.customer[…].terraform_data.example'):
+                    self.assertIn(text, visible)
+                for private in ('PRIVATE-JSON', 'private-index', 'private-source', 'arbitrary provider payload'):
+                    self.assertNotIn(private, visible)
 
     def test_stderr_unavailable_does_not_prevent_failure(self):
-        result = self.bash(run_block('Terraform Plan'), PLAN_FAIL='1', RUNNER_TEMP=str(self.root / 'missing'))
+        result = self.bash(run_block('Terraform Plan'), PLAN_FAIL='1',
+                           TERRAFORM_DIAGNOSTICS_MODE='human-readable', RUNNER_TEMP=str(self.root / 'missing'))
         self.assertEqual(result.returncode, 7)
         self.assertIn('Terraform plan failed', self.summary.read_text())
         self.assertNotIn('<details>', self.summary.read_text())
@@ -373,7 +369,7 @@ esac
             step = MANIFEST.split(f'    - name: {name}\n', 1)[1].split('\n    - name:', 1)[0]
             self.assertIn("inputs.execution-mode != 'reviewed-apply'", step)
         self.assertIn("inputs.execution-mode == 'legacy' && steps.plan.outcome", MANIFEST)
-        self.assertIn('terraform-apply-saved@af5e84a40438273e9a71ac5ee49bec2f5de71c76', MANIFEST)
+        self.assertIn('terraform-apply-saved@d0c20d15e770478582e1c51c6d74cdae9add7688', MANIFEST)
         self.assertIn('apply-summary-mode: ${{ inputs.apply-summary-mode }}', MANIFEST)
         self.assertIn('ref: ${{ steps.reviewed_plan.outputs.commit }}', MANIFEST)
         self.assertIn('plan-sha256: ${{ steps.reviewed_plan.outputs.sha256 }}', MANIFEST)
@@ -399,7 +395,7 @@ esac
         result = self.bash(plan, **env, PLAN_ARGS='-destroy=false -detailed-exitcode')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(self.calls.read_text().splitlines()[-1].endswith(
-            '-destroy -detailed-exitcode=false -out=tfplan.tfplan'))
+            '-destroy -detailed-exitcode=false -json -out=tfplan.tfplan'))
         self.write_plan([['delete']])
         self.assertEqual(self.summarize().returncode, 0)
         summary = self.summary.read_text()
@@ -412,8 +408,8 @@ esac
         self.assertIn('steps.plan.outcome == \'success\' && inputs.apply == \'true\'', MANIFEST)
         self.assertIn("always() && steps.plan.outcome != 'skipped'", MANIFEST)
         self.assertIn('terraform_wrapper: false', MANIFEST)
-        self.assertIn("default: 'counts-only'", MANIFEST)
-        self.assertIn('PLAN_SUMMARY_MODE: ${{ inputs.plan-summary-mode }}', MANIFEST)
+        self.assertIn("default: 'human-readable'", MANIFEST)
+        self.assertIn('|| inputs.plan-summary-mode }}', MANIFEST)
         self.assertNotRegex(MANIFEST, r'upload-artifact|terraform show -json.*>')
         (self.root / 'tfplan.tfplan').write_text('stale')
         failed = self.bash(plan, PLAN_FAIL='1', PLAN_ARGS='-var=password=SECRET')
@@ -428,33 +424,27 @@ esac
         # The same saved plan is passed to apply, and its output stays local.
         applied = self.bash(apply, APPLY_EXIT='4')
         self.assertEqual(applied.returncode, 4)
-        self.assertIn('apply -input=false -auto-approve tfplan.tfplan', self.calls.read_text())
+        self.assertIn('apply -input=false -json -auto-approve tfplan.tfplan', self.calls.read_text())
         self.assertNotIn('APPLY-SECRET', applied.stdout + applied.stderr)
         self.assertIn('APPLY-SECRET', (self.root / 'apply-result.txt').read_text())
 
 
 class LocalTerraformTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('terraform'), 'Terraform is not installed')
-    def test_real_failed_plan_reports_diagnostic(self):
-        # Invalid local configuration; no providers, backend, credentials or apply.
+    def test_real_failed_plan_redacts_diagnostics(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            (root / 'main.tf').write_text('this is invalid terraform\n')
-            (root / 'terraform.rc').write_text('disable_checkpoint = true\n')
-            env = {key: value for key, value in os.environ.items()
-                   if not key.startswith(('TF_', 'ARM_', 'AWS_', 'GOOGLE_'))}
-            env.update(HOME=temp, TF_CLI_CONFIG_FILE=str(root / 'terraform.rc'),
+            (root / 'main.tf').write_text('resource "terraform_data" "fixture" { input = var.missing }\n')
+            env = dict(PATH=os.environ['PATH'], HOME=temp, TMPDIR=temp,
                        TF_IN_AUTOMATION='1', PLAN_ARGS='', ACTION_PATH=str(ACTION),
                        GITHUB_STEP_SUMMARY=str(root / 'summary'), RUNNER_TEMP=temp)
             result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', run_block('Terraform Plan')],
                                     cwd=root, env=env, capture_output=True, text=True)
-            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.returncode, 1)
             summary = (root / 'summary').read_text()
-            self.assertIn('<details>', summary)
-            self.assertIn('Error:', summary)
-            self.assertIn('main.tf', summary)
-            self.assertNotIn('Error:', result.stdout + result.stderr)
-            self.assertFalse((root / 'tfplan.tfplan').exists())
+            self.assertIn('Invalid Terraform reference', summary)
+            self.assertIn('main.tf:1:', summary)
+            self.assertNotIn('var.missing', summary + result.stdout + result.stderr)
             self.assertFalse((root / 'terraform.tfstate').exists())
 
     @unittest.skipUnless(shutil.which('terraform'), 'Terraform is not installed')
@@ -485,8 +475,8 @@ resource "terraform_data" "private" { input = var.secret }
             self.assertEqual(summary.returncode, 0, summary.stderr)
             output = (root / 'summary').read_text()
             self.assertIn('| create | 2 |', output)
-            self.assertIn('public-marker', output)
-            self.assertIn('(sensitive value)', output)
+            self.assertNotIn('public-marker', output)
+            self.assertIn('values obfuscated', output)
             self.assertNotIn('PRIVATE-MARKER', output + summary.stdout + summary.stderr)
             self.assertNotIn('PRIVATE-MARKER', (root / 'summary').read_text())
 
@@ -538,7 +528,7 @@ resource "terraform_data" "private" { input = var.secret }
         plan = root / 'tfplan.tfplan'
         checksum = hashlib.sha256(plan.read_bytes()).hexdigest()
         (root / 'summary').unlink()
-        self.assertEqual(run(['bash', str(ACTION / 'summarize-plan.sh')]).returncode, 0)
+        self.assertEqual(run(['bash', str(ACTION / 'summarize-plan.sh')], PLAN_SUMMARY_MODE='counts-only').returncode, 0)
         self.assertIn('| delete | 1 |', (root / 'summary').read_text())
         self.assertNotIn('terraform_data.example', (root / 'summary').read_text())
         storage = FakeBlobs()

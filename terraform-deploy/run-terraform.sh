@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Terraform diagnostics may be sensitive; failed stages publish a bounded stderr excerpt.
+# Keep native output private and publish only structured, obfuscated diagnostics.
 case "${1:-}" in
   init)
     stage=init; output=init-result.txt
@@ -19,17 +19,25 @@ case "${1:-}" in
 esac
 shift
 umask 077
+# Keep Terraform trace output out of captures that feed workflow summaries.
+unset TF_LOG TF_LOG_CORE TF_LOG_PROVIDER TF_LOG_PATH
 # Replace any prior captured output so an existing file cannot retain permissive modes.
 output_ready=false
 diagnostic_file=''
 diagnostic_file=$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/terraform-diagnostic.XXXXXXXX" 2>/dev/null) || diagnostic_file=''
-trap '[[ -z "$diagnostic_file" ]] || rm -f -- "$diagnostic_file"' EXIT
+retain_private_stderr() {
+  if [[ -n "$diagnostic_file" ]]; then
+    if [[ "$output_ready" == true ]]; then
+      cat "$diagnostic_file" >> "$output" 2>/dev/null || :
+    fi
+    rm -f -- "$diagnostic_file"
+  fi
+}
+trap retain_private_stderr EXIT
 if rm -f -- "$output" 2>/dev/null; then
   output_ready=true
   if [[ -n "$diagnostic_file" ]]; then
     if "$@" > "$output" 2> "$diagnostic_file"; then status=0; else status=$?; fi
-    # Keep both streams on the runner; this must not change Terraform's status.
-    cat "$diagnostic_file" >> "$output" 2>/dev/null || :
   elif "$@" > "$output" 2>&1; then
     status=0
   else
@@ -51,8 +59,8 @@ printf '::error::Terraform %s failed (exit status %d). %s See terraform-deploy R
 # A summary write failure must not replace the original Terraform exit status.
 if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
   { printf '### Terraform %s failed\n\nExit status %d. %s See terraform-deploy README: Failure diagnostics.\n' "$stage" "$status" "$advice" >> "$GITHUB_STEP_SUMMARY"; } 2>/dev/null || :
-  if [[ "${TERRAFORM_PRIVATE_DIAGNOSTICS:-false}" != true && "$output_ready" == true && -n "$diagnostic_file" && -s "$diagnostic_file" ]]; then
-    python3 "$(dirname "${BASH_SOURCE[0]}")/summarize-failure.py" "$diagnostic_file" 2>/dev/null || :
+  if [[ "$output_ready" == true && -n "$diagnostic_file" ]]; then
+    python3 "$(dirname "${BASH_SOURCE[0]}")/summarize-failure.py" "$output" "$diagnostic_file" 2>/dev/null || :
   fi
 fi
 exit "$status"
