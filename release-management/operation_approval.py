@@ -16,14 +16,26 @@ The record names the exact operation and artifact being authorized. The verifier
 - a merged PR into the default branch, merged by a human;
 - exactly one changed file, which is the operation record;
 - the record at the merge commit to match the requested operation, environment and artifact;
-- an APPROVED review of the exact final head by a human who is neither the PR author nor the
-  actor running the operation.
+- an APPROVED review of the exact final head by a human other than the PR author;
+- that the operator did not approve the record at all.
 
-The trunk ruleset (one approval, last-push approval) and CODEOWNERS with code-owner review
-restrict who can approve the record.
+Authorized team. GitHub's own enforcement guarantees that a member of the authorized team approved:
+- CODEOWNERS at the merge commit must assign the record path to exactly that team;
+- the default branch's rules must require code-owner review, last-push approval and dismissal of
+  stale reviews.
+
+Since the operator approved nothing, that team approval is independent of the operator too. The
+default GITHUB_TOKEN cannot read team membership, so the check relies on this enforcement.
+
+Freshness. An approval authorizes runs created within --max-age-hours of the merge, and only while
+the record is still the current version on the default branch: a later record revokes it.
+Re-run attempts keep their run's creation time, so retries of the same operation stay valid. No
+state store is needed.
 """
 import argparse
 import base64
+import fnmatch
+from datetime import datetime, timedelta, timezone
 import json
 import os
 import re
@@ -52,8 +64,38 @@ def gh(path):
     return [item for page in pages for item in page]
 
 
-def verify(api, repo, number, operation, environment, artifact, actor):
+CODEOWNERS = ('.github/CODEOWNERS', 'CODEOWNERS', 'docs/CODEOWNERS')
+
+
+def when(text):
+    return datetime.fromisoformat(text.replace('Z', '+00:00')).astimezone(timezone.utc)
+
+
+def owners(api, repo, ref, path):
+    """Owners of path in the CODEOWNERS file at ref (the last matching rule wins)."""
+    for location in CODEOWNERS:
+        try:
+            content = api(f'repos/{repo}/contents/{location}?ref={ref}')
+        except Exception:  # noqa: BLE001 - absent file
+            continue
+        found = None
+        for line in base64.b64decode(content['content']).decode().splitlines():
+            parts = line.split('#', 1)[0].split()
+            if not parts:
+                continue
+            pattern, names = parts[0], parts[1:]
+            anchored = pattern.lstrip('/')
+            if pattern == '*' or (anchored.endswith('/') and path.startswith(anchored)) or \
+                    fnmatch.fnmatchcase(path, anchored) or path.startswith(anchored.rstrip('/') + '/'):
+                found = names
+        return found
+    return None
+
+
+def verify(api, repo, number, operation, environment, artifact, actor, team, run_id, max_age_hours=72):
     require(operation in OPERATIONS, f'Unknown operation {operation!r}')
+    require(re.fullmatch(r'[A-Za-z0-9-]+/[A-Za-z0-9._-]+', team or ''), 'Name the authorized team as org/team')
+    require(actor, 'The operator identity is required')
     require(environment and artifact, 'Operation environment and artifact are required')
     pr = api(f'repos/{repo}/pulls/{int(number)}')
     default = api(f'repos/{repo}')['default_branch']
@@ -63,7 +105,20 @@ def verify(api, repo, number, operation, environment, artifact, actor):
     require(len(files) == 1 and RECORD.match(files[0]['filename']) and files[0]['status'] in {'added', 'modified'},
             'The operation PR must add or modify exactly one .github/production/<name>.json record')
     path, merge = files[0]['filename'], pr['merge_commit_sha']
+    require(owners(api, repo, merge, path) == [f'@{team}'],
+            f'CODEOWNERS at the merge commit must assign {path} to exactly @{team}')
+    rules = [rule.get('parameters', {}) for rule in api(f'repos/{repo}/rules/branches/{quote(default, safe="")}')
+             if rule.get('type') == 'pull_request']
+    require(any(r.get('require_code_owner_review') and r.get('require_last_push_approval')
+                and r.get('dismiss_stale_reviews_on_push') and r.get('required_approving_review_count', 0) >= 1
+                for r in rules), 'The default branch must require code-owner, last-push and fresh approval')
+    run = api(f'repos/{repo}/actions/runs/{int(run_id)}')
+    started, merged = when(run['created_at']), when(pr['merged_at'])
+    require(merged <= started <= merged + timedelta(hours=max_age_hours),
+            f'Operation PR #{int(number)} authorizes runs started within {max_age_hours}h of its merge')
     content = api(f'repos/{repo}/contents/{quote(path)}?ref={merge}')
+    current = api(f'repos/{repo}/contents/{quote(path)}?ref={quote(default, safe="")}')
+    require(current['sha'] == content['sha'], 'A later change to the operation record has revoked this approval')
     record = json.loads(base64.b64decode(content['content']))
     require(isinstance(record, dict), 'The operation record must be a JSON object')
     for key, wanted in (('operation', operation), ('environment', environment), ('artifact', artifact)):
@@ -73,14 +128,17 @@ def verify(api, repo, number, operation, environment, artifact, actor):
     for review in api(f'repos/{repo}/pulls/{int(number)}/reviews'):
         if review['state'] not in ('COMMENTED', 'PENDING'):
             latest[review['user']['login']] = review
+    require(not any(r['state'] == 'APPROVED' for login, r in latest.items() if login == actor),
+            'The operator must not approve its own operation record')
     approvals = [{'user': login, 'approved_at': review['submitted_at'], 'pr': int(number), 'record': path}
                  for login, review in sorted(latest.items())
                  if review['state'] == 'APPROVED' and review['user']['type'] == 'User'
-                 and review['commit_id'] == head and login not in {author, actor}]
+                 and review['commit_id'] == head and login != author]
     require(approvals, 'The operation record requires an approval of its exact final head by a human '
                        'other than its author and the operator')
     return {'operation': operation, 'environment': environment, 'artifact': artifact, 'pr': int(number),
-            'merge_sha': merge, 'record': path, 'reason': record.get('reason', ''), 'approvals': approvals}
+            'merge_sha': merge, 'record': path, 'reason': record.get('reason', ''), 'team': team,
+            'merged_at': pr['merged_at'], 'run_created_at': run['created_at'], 'approvals': approvals}
 
 
 def main(argv=None):
@@ -91,9 +149,13 @@ def main(argv=None):
     p.add_argument('--environment', required=True)
     p.add_argument('--artifact', required=True)
     p.add_argument('--actor', default=os.environ.get('GITHUB_TRIGGERING_ACTOR') or os.environ.get('GITHUB_ACTOR', ''))
+    p.add_argument('--team', required=True, help='Authorized approver team, org/team')
+    p.add_argument('--run-id', default=os.environ.get('GITHUB_RUN_ID'), required=not os.environ.get('GITHUB_RUN_ID'))
+    p.add_argument('--max-age-hours', type=int, default=72)
     args = p.parse_args(argv)
     try:
-        result = verify(gh, args.repo, args.pr, args.operation, args.environment, args.artifact, args.actor)
+        result = verify(gh, args.repo, args.pr, args.operation, args.environment, args.artifact, args.actor,
+                        args.team, args.run_id, args.max_age_hours)
     except Refused as error:
         print(f'::error::{error}', file=sys.stderr)
         return 1

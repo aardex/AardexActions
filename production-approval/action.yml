@@ -16,8 +16,16 @@ inputs:
   artifact:
     description: Exact image reference with digest, or saved Terraform plan ID
     required: true
+  team:
+    description: Authorized approver team (org/team), enforced through CODEOWNERS and code-owner review
+    required: false
+    default: aardex/developers
+  max-age-hours:
+    description: Runs must start within this many hours of the operation PR merge (re-run attempts keep their start)
+    required: false
+    default: '72'
   github-token:
-    description: Token with pull-requests:read and contents:read
+    description: Token with contents:read, pull-requests:read and actions:read (declare these job permissions)
     required: false
     default: ${{ github.token }}
 outputs:
@@ -35,9 +43,12 @@ runs:
         OPERATION: ${{ inputs.operation }}
         ENVIRONMENT: ${{ inputs.environment }}
         ARTIFACT: ${{ inputs.artifact }}
+        TEAM: ${{ inputs.team }}
+        MAX_AGE: ${{ inputs.max-age-hours }}
       run: |
         set -euo pipefail
         record="$(python3 "$GITHUB_ACTION_PATH/../release-management/operation_approval.py" --pr "$APPROVAL_PR" \
-          --operation "$OPERATION" --environment "$ENVIRONMENT" --artifact "$ARTIFACT")"
+          --operation "$OPERATION" --environment "$ENVIRONMENT" --artifact "$ARTIFACT" \
+          --team "$TEAM" --max-age-hours "$MAX_AGE")"
         echo "record=$record" >> "$GITHUB_OUTPUT"
         jq -r '"Approved \(.operation) of \(.artifact) via operation PR #\(.pr) by \([.approvals[].user]|join(", "))"' <<<"$record" >> "$GITHUB_STEP_SUMMARY"

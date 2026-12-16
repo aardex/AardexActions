@@ -68,6 +68,11 @@ on:
         required: false
         type: string
         default: ''
+      approval-team:
+        description: Team (org/team) that CODEOWNERS and code-owner review require to approve operation records
+        required: false
+        type: string
+        default: aardex/developers
       wait-for-replicas:
         description: Require at least one running replica of the new revision (disable for scale-to-zero apps)
         required: false
@@ -90,6 +95,7 @@ on:
 permissions:
   contents: read
   actions: read
+  pull-requests: read # approval-pr: read the operation PR, its files and reviews
 
 jobs:
   promote:
@@ -156,6 +162,7 @@ jobs:
           ENVIRONMENT: ${{ inputs.environment }}
           RUN_URL: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/approvals
           APPROVAL_PR: ${{ inputs.approval-pr }}
+          APPROVAL_TEAM: ${{ inputs.approval-team }}
           IMAGE_REF: ${{ inputs.image-ref }}
           OPERATION: ${{ inputs.promotion-policy == 'historical-rollback' && 'rollback' || 'promote' }}
           # The pinned actionlint predates GitHub.com's reusable-workflow job identity fields.
@@ -164,12 +171,12 @@ jobs:
           set -euo pipefail
           approvals="$(gh api "$RUN_URL" | jq -c --arg env "$ENVIRONMENT" \
             '[.[] | select(.state == "approved") | select(any(.environments[]; (.name | ascii_downcase) == ($env | ascii_downcase))) | {user: .user.login, comment: .comment}]')"
-          if [[ -n "$APPROVAL_PR" ]]; then
+          if [[ -n "${APPROVAL_PR:-}" ]]; then
             [[ "$APPROVAL_PR" =~ ^[0-9]+$ && "$TOOLS_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo 'Invalid approval PR or tools revision.' >&2; exit 1; }
             verifier="$(mktemp "$RUNNER_TEMP/operation-approval.XXXXXXXX.py")"
             curl --fail --silent --show-error --retry 2 --max-time 30 --output "$verifier" \
               "https://raw.githubusercontent.com/aardex/AardexActions/$TOOLS_SHA/release-management/operation_approval.py"
-            record="$(python3 "$verifier" --pr "$APPROVAL_PR" --operation "$OPERATION" \
+            record="$(python3 "$verifier" --pr "$APPROVAL_PR" --operation "$OPERATION" --team "$APPROVAL_TEAM" \
               --environment "$ENVIRONMENT" --artifact "$IMAGE_REF")"
             approvals="$(jq -c --argjson env "$approvals" '$env + [.approvals[] | {user, comment: ("operation PR #\(.pr) " + .record)}]' <<<"$record")"
           fi

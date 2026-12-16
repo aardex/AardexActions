@@ -15,12 +15,18 @@ HEAD, MERGE = 'b' * 40, 'c' * 40
 def fixture(**changes):
     record = {'operation': 'promote', 'environment': 'prod', 'artifact': DIGEST, 'reason': 'release 1.2.0'}
     record.update(changes.pop('record', {}))
+    codeowners = changes.pop('codeowners', '* @aardex/admin\n/.github/production/ @aardex/developers\n')
     data = {
+        'codeowners': {'content': base64.b64encode(codeowners.encode()).decode()},
+        'rules': [{'type': 'pull_request', 'parameters': {'require_code_owner_review': True, 'require_last_push_approval': True,
+                                                           'dismiss_stale_reviews_on_push': True, 'required_approving_review_count': 1}}],
+        'run': {'created_at': '2026-12-16T12:00:00Z'},
+        'current': None,
         'repo': {'default_branch': 'main'},
-        'pr': {'merged': True, 'base': {'ref': 'main'}, 'merged_by': {'type': 'User', 'login': 'merger'},
+        'pr': {'merged': True, 'merged_at': '2026-12-16T10:30:00Z', 'base': {'ref': 'main'}, 'merged_by': {'type': 'User', 'login': 'merger'},
                'user': {'login': 'author'}, 'head': {'sha': HEAD}, 'merge_commit_sha': MERGE},
         'files': [{'filename': '.github/production/mma-api.json', 'status': 'modified'}],
-        'content': {'content': base64.b64encode(json.dumps(record).encode()).decode()},
+        'content': {'sha': 'r1', 'content': base64.b64encode(json.dumps(record).encode()).decode()},
         'reviews': [{'state': 'APPROVED', 'user': {'login': 'reviewer', 'type': 'User'}, 'commit_id': HEAD,
                      'submitted_at': '2026-12-16T10:00:00Z'}],
     }
@@ -29,6 +35,16 @@ def fixture(**changes):
     def api(path):
         if path == f'repos/{REPO}':
             return data['repo']
+        if 'CODEOWNERS' in path:
+            if not path.startswith(f'repos/{REPO}/contents/.github/CODEOWNERS'):
+                raise FileNotFoundError(path)
+            return data['codeowners']
+        if '/rules/branches/' in path:
+            return data['rules']
+        if '/actions/runs/' in path:
+            return data['run']
+        if '/contents/' in path and path.endswith('?ref=main'):
+            return data['current'] or data['content']
         if path.endswith('/files'):
             return data['files']
         if path.endswith('/reviews'):
@@ -40,8 +56,8 @@ def fixture(**changes):
     return api
 
 
-def run(api, operation='promote', artifact=DIGEST, actor='operator'):
-    return oa.verify(api, REPO, 7, operation, 'prod', artifact, actor)
+def run(api, operation='promote', artifact=DIGEST, actor='operator', team='aardex/developers'):
+    return oa.verify(api, REPO, 7, operation, 'prod', artifact, actor, team, 99, 72)
 
 
 class OperationApproval(unittest.TestCase):
@@ -64,6 +80,9 @@ class OperationApproval(unittest.TestCase):
                   'submitted_at': 'x'}]
         self.refused(fixture(reviews=stale))
         self.refused(fixture(), actor='reviewer')
+        operator_also = fixture()('x/reviews') + [{'state': 'APPROVED', 'user': {'login': 'operator', 'type': 'User'},
+                                                    'commit_id': HEAD, 'submitted_at': 'y'}]
+        self.refused(fixture(reviews=operator_also))
         own = [{'state': 'APPROVED', 'user': {'login': 'author', 'type': 'User'}, 'commit_id': HEAD, 'submitted_at': 'x'}]
         self.refused(fixture(reviews=own))
         bot = [{'state': 'APPROVED', 'user': {'login': 'bot', 'type': 'Bot'}, 'commit_id': HEAD, 'submitted_at': 'x'}]
@@ -82,6 +101,22 @@ class OperationApproval(unittest.TestCase):
         extra = [{'filename': '.github/production/a.json', 'status': 'added'}, {'filename': 'src/x.cs', 'status': 'modified'}]
         self.refused(fixture(files=extra))
         self.refused(fixture(files=[{'filename': 'deploy/prod.json', 'status': 'added'}]))
+
+
+    def test_requires_the_authorized_team_and_code_owner_enforcement(self):
+        self.refused(fixture(), team='aardex/admin')
+        self.refused(fixture(codeowners='/.github/production/ @aardex/developers @someone\n'))
+        self.refused(fixture(codeowners='/.github/production/ @aardex/developers\n/.github/ @aardex/admin\n'))
+        weak = [{'type': 'pull_request', 'parameters': {'require_code_owner_review': False, 'require_last_push_approval': True,
+                                                        'dismiss_stale_reviews_on_push': True, 'required_approving_review_count': 1}}]
+        self.refused(fixture(rules=weak))
+        self.assertEqual('aardex/developers', run(fixture(codeowners='/.github/production/*.json @aardex/developers\n'))['team'])
+
+    def test_freshness_and_revocation(self):
+        self.refused(fixture(run={'created_at': '2026-12-20T10:31:00Z'}))
+        self.refused(fixture(run={'created_at': '2026-12-16T10:00:00Z'}))
+        self.refused(fixture(current={'sha': 'r2', 'content': ''}))
+        self.assertEqual('2026-12-16T12:00:00Z', run(fixture())['run_created_at'])
 
 
 if __name__ == '__main__':

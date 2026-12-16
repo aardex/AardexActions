@@ -27,8 +27,20 @@ rollback therefore reuse the Managed Release approval model: an independent huma
      plan ID before the apply step.
 
 The operation fails before any change unless all of these hold:
-- the merged record matches the requested operation, environment and artifact exactly;
-- the approver is a human;
-- the approver is neither the record's author nor the operator.
+- **Binding:** the merged record matches the requested operation, environment and artifact exactly.
+- **Independent approval:** the exact final head is approved by a human other than the author. The operator approved
+  nothing.
+- **Authorized team:** CODEOWNERS at the merge commit assigns the record path to exactly `@<team>`, and the default
+  branch's rules require code-owner review, last-push approval and dismissal of stale reviews. GitHub therefore
+  guarantees a team member approved. The default `GITHUB_TOKEN` cannot read team membership, so this enforcement is
+  the membership check.
+- **Freshness:** the run started within `max-age-hours` (default 72) of the merge, and the record is still the current
+  version on the default branch. A later record revokes the approval. Re-run attempts keep their run's creation
+  time, so retries of the same operation stay valid. No state store is needed.
+
+**Permissions.** A job that calls the reusable workflow or this action must grant `contents: read`,
+`pull-requests: read` and `actions: read`.
+
+**Activation.** Keep Production approval paths inactive until the approver team's membership is confirmed.
 
 Alpha and Beta do not use this.
