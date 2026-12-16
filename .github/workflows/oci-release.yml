@@ -24,7 +24,7 @@ jobs:
           python3 -m pip install -r release-management/requirements-ci.txt
           native="$(mktemp -d "$RUNNER_TEMP/en45-native.XXXXXXXX")"
           cp oci-release/registry.py "$native/registry.py"
-          env -i PATH="$PATH" HOME="$native" python3 "$native/registry.py" install-crane
+          env -i PATH="$PATH" HOME="$native" python3 "$native/registry.py" install-tools
           env -i PATH="$PATH" HOME="$native" EN45_TEST_CRANE="$native/crane" python3 -m unittest discover -s oci-release/tests -v
           env -i PATH="$PATH" HOME="$RUNNER_TEMP" python3 -m unittest discover -s trivy-scan/tests -v
       - name: Verify the hosted workflow identity and binary-safe GitHub client

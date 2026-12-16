@@ -3,6 +3,11 @@ name: OCI publish once
 # Reusable workflow (EN-45 / INFRA-396). Builds one exact source SHA once, pushes it to the shared private registry
 # under a unique, never-reused tag and returns the content-addressed reference that every environment deploys.
 # Re-running for the same SHA reuses the existing image instead of rebuilding, so a digest is never replaced.
+#
+# Building and publishing are separate jobs. A standard GitHub-hosted runner builds with BuildKit and exports the
+# complete OCI image (index, runtime manifest, SBOM and provenance) as a short-lived run artifact; it receives no
+# Azure or registry credential. The private runner group, which has no Docker daemon, copies that exact OCI graph
+# to the registry with ORAS, so the root digest and attestations are unchanged, then qualifies the digest.
 
 on:
   workflow_call:
@@ -70,7 +75,7 @@ on:
         type: boolean
         default: false
       runs-on:
-        description: JSON runs-on value. The default private runner group reaches the registry over Private Link.
+        description: JSON runs-on value for the registry jobs (legacy only). Strict publication uses the private group.
         required: false
         type: string
         default: '{"group":"aardex"}'
@@ -101,10 +106,10 @@ on:
         value: ${{ jobs.publish.outputs.digest }}
       tag:
         description: Unique informational tag
-        value: ${{ jobs.publish.outputs.tag }}
+        value: ${{ jobs.resolve.outputs.tag }}
       source-sha:
         description: Exact source commit that was built
-        value: ${{ jobs.publish.outputs.source-sha }}
+        value: ${{ jobs.resolve.outputs.sha }}
       manifest-data:
         description: EN-44 release-management manifest-data JSON declaring this image for source-sha
         value: ${{ jobs.publish.outputs.manifest-data }}
@@ -113,21 +118,18 @@ permissions:
   contents: read
 
 jobs:
-  publish:
+  resolve:
     runs-on: ${{ fromJSON(inputs.publication-policy == 'legacy' && inputs.runs-on || '{"group":"aardex"}') }}
     environment: ${{ inputs.credential-environment }}
-    timeout-minutes: 60
-    concurrency:
-      group: en45-publish-${{ inputs.registry }}-${{ inputs.image-name }}
-      cancel-in-progress: false
+    timeout-minutes: 15
     outputs:
-      image-ref: ${{ steps.qualified.outputs.image-ref }}
-      digest: ${{ steps.qualified.outputs.digest }}
-      publication-receipt: ${{ steps.qualified.outputs.publication-receipt }}
+      sha: ${{ steps.plan.outputs.sha }}
       tag: ${{ steps.plan.outputs.tag }}
-      source-sha: ${{ steps.plan.outputs.sha }}
-      manifest-data: ${{ steps.qualified.outputs.manifest-data }}
-      immutable-lock-verified: ${{ steps.lock.outputs.verified || 'false' }}
+      created: ${{ steps.plan.outputs.created }}
+      scan-name: ${{ steps.plan.outputs.scan-name }}
+      receipt-name: ${{ steps.plan.outputs.receipt-name }}
+      image-artifact: ${{ steps.plan.outputs.image-artifact }}
+      digest: ${{ steps.existing.outputs.digest }}
     steps:
       - name: Validate inputs
         env:
@@ -224,6 +226,7 @@ jobs:
             key="$(printf '%s' "$IMAGE" | sha256sum | cut -d' ' -f1)"
             echo "scan-name=oci-scan-$GITHUB_RUN_ATTEMPT-$key"
             echo "receipt-name=oci-receipt-$GITHUB_RUN_ATTEMPT-$key"
+            echo "image-artifact=oci-image-$GITHUB_RUN_ATTEMPT-$key"
           } >> "$GITHUB_OUTPUT"
 
       - name: Load EN-45 tools at the reusable workflow revision
@@ -239,7 +242,7 @@ jobs:
             curl --fail --silent --show-error --retry 2 --max-time 30 \
               "https://raw.githubusercontent.com/aardex/AardexActions/$TOOLS_SHA/oci-release/$file" --output "$directory/$file"
           done
-          python3 "$directory/registry.py" install-crane
+          python3 "$directory/registry.py" install-tools
           printf 'path=%s\nsha=%s\n' "$directory" "$TOOLS_SHA" >> "$GITHUB_OUTPUT"
 
       - name: Load Azure automation credential
@@ -253,6 +256,7 @@ jobs:
       - name: Sign in to Azure and the registry
         env:
           REGISTRY: ${{ inputs.registry }}
+          TOOLS: ${{ steps.tools.outputs.path }}
         run: |
           set -euo pipefail
           client_id="$(jq -r .clientId <<<"$AZ_CRED")"
@@ -260,7 +264,10 @@ jobs:
           client_secret="$(jq -r .clientSecret <<<"$AZ_CRED")"
           echo "::add-mask::$client_secret"
           az login --service-principal --username "$client_id" --password "$client_secret" --tenant "$tenant_id" --allow-no-subscriptions --output none --only-show-errors
-          az acr login --name "${REGISTRY%%.*}" --only-show-errors
+          # No Docker daemon: exchange the Azure session for a registry token and store it for Crane, ORAS and Trivy.
+          token="$(az acr login --name "${REGISTRY%%.*}" --expose-token --query accessToken --output tsv --only-show-errors)"
+          echo "::add-mask::$token"
+          "$TOOLS/crane" auth login "$REGISTRY" --username 00000000-0000-0000-0000-000000000000 --password-stdin <<<"$token" >/dev/null
 
       - name: Reuse an image already published for this source
         id: existing
@@ -274,17 +281,50 @@ jobs:
           digest="$(python3 "$TOOLS/registry.py" lookup "$REGISTRY" "$IMAGE" "$TAG")"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
+      - name: Sign out of the lookup session
+        if: always()
+        env:
+          REGISTRY: ${{ inputs.registry }}
+          TOOLS: ${{ steps.tools.outputs.path }}
+        run: |
+          [[ -z "$TOOLS" ]] || "$TOOLS/crane" auth logout "$REGISTRY" >/dev/null 2>&1 || true
+          az logout || true
+
+  build:
+    needs: resolve
+    if: needs.resolve.outputs.digest == ''
+    # Standard hosted runner: BuildKit needs a Docker daemon, which the private ACI runners cannot provide.
+    # This job holds no Azure or registry credential; only the optional read-only NuGet token is mounted.
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      digest: ${{ steps.export.outputs.digest }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+
+      - name: Confirm the exact source checkout
+        env:
+          EXPECTED: ${{ needs.resolve.outputs.sha }}
+          POLICY: ${{ inputs.publication-policy }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$EXPECTED" ]] || { echo 'Checkout does not match the resolved source.' >&2; exit 1; }
+          if [[ "$POLICY" == strict && -n "$(git status --porcelain --untracked-files=all)" ]]; then
+            echo 'Strict publication requires a clean source checkout.' >&2; exit 1
+          fi
+
       - name: Set up Docker Buildx
-        if: steps.existing.outputs.digest == ''
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
         with:
           version: v0.35.0
           driver: docker-container
           driver-opts: image=moby/buildkit:v0.33.1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
 
-      - name: Build and push once
+      - name: Build once as an OCI image
         id: build
-        if: steps.existing.outputs.digest == ''
         uses: docker/build-push-action@ee4ca427a2f43b6a16632044ca514c076267da23 # v6.19.0
         env:
           NUGET_PAT_SECRET: ${{ (inputs.nuget-secret || inputs.publication-policy == 'strict') && secrets.NUGET_PAT || '' }}
@@ -296,26 +336,138 @@ jobs:
           context: ${{ inputs.context }}
           file: ${{ inputs.dockerfile }}
           platforms: ${{ inputs.platforms }}
-          push: true
+          push: false
+          outputs: type=oci,dest=${{ runner.temp }}/oci-image.tar
           provenance: ${{ inputs.publication-policy == 'strict' && 'mode=min,version=v1' || 'false' }}
           sbom: ${{ inputs.publication-policy == 'strict' }}
-          tags: ${{ inputs.registry }}/${{ inputs.image-name }}:${{ steps.plan.outputs.tag }}
+          tags: ${{ inputs.registry }}/${{ inputs.image-name }}:${{ needs.resolve.outputs.tag }}
           labels: |
-            org.opencontainers.image.revision=${{ steps.plan.outputs.sha }}
+            org.opencontainers.image.revision=${{ needs.resolve.outputs.sha }}
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.version=${{ inputs.version || steps.plan.outputs.tag }}
-            org.opencontainers.image.created=${{ steps.plan.outputs.created }}
+            org.opencontainers.image.version=${{ inputs.version || needs.resolve.outputs.tag }}
+            org.opencontainers.image.created=${{ needs.resolve.outputs.created }}
           build-args: ${{ inputs.build-args }}
           secret-envs: ${{ (inputs.nuget-secret || (inputs.publication-policy == 'strict' && secrets.NUGET_PAT != '')) && 'nuget_pat=NUGET_PAT_SECRET' || '' }}
+
+      - name: Confirm the exported OCI root
+        id: export
+        env:
+          ARCHIVE: ${{ runner.temp }}/oci-image.tar
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo 'BuildKit did not report an OCI root digest.' >&2; exit 1; }
+          root="$(tar -xOf "$ARCHIVE" index.json | jq -er '.manifests | select(length == 1) | .[0].digest')"
+          [[ "$root" == "$DIGEST" ]] || { echo 'The exported OCI layout does not contain the built root.' >&2; exit 1; }
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+
+      - name: Hand the OCI image to the publication job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ needs.resolve.outputs.image-artifact }}
+          path: ${{ runner.temp }}/oci-image.tar
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    needs: [resolve, build]
+    if: always() && needs.resolve.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped')
+    runs-on: ${{ fromJSON(inputs.publication-policy == 'legacy' && inputs.runs-on || '{"group":"aardex"}') }}
+    environment: ${{ inputs.credential-environment }}
+    timeout-minutes: 60
+    concurrency:
+      group: en45-publish-${{ inputs.registry }}-${{ inputs.image-name }}
+      cancel-in-progress: false
+    outputs:
+      image-ref: ${{ steps.qualified.outputs.image-ref }}
+      digest: ${{ steps.qualified.outputs.digest }}
+      publication-receipt: ${{ steps.qualified.outputs.publication-receipt }}
+      manifest-data: ${{ steps.qualified.outputs.manifest-data }}
+      immutable-lock-verified: ${{ steps.lock.outputs.verified || 'false' }}
+    steps:
+      - name: Load EN-45 tools at the reusable workflow revision
+        id: tools
+        env:
+          # The pinned actionlint predates GitHub.com's reusable-workflow job identity fields.
+          TOOLS_SHA: ${{ fromJSON(toJSON(job)).workflow_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$TOOLS_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo 'Reusable workflow SHA is unavailable.' >&2; exit 1; }
+          directory="$(mktemp -d "$RUNNER_TEMP/en45.XXXXXXXX")"
+          for file in registry.py receipt.py; do
+            curl --fail --silent --show-error --retry 2 --max-time 30 \
+              "https://raw.githubusercontent.com/aardex/AardexActions/$TOOLS_SHA/oci-release/$file" --output "$directory/$file"
+          done
+          python3 "$directory/registry.py" install-tools
+          printf 'path=%s\nsha=%s\n' "$directory" "$TOOLS_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Load Azure automation credential
+        uses: 1password/load-secrets-action@581a835fb51b8e7ec56b71cf2ffddd7e68bb25e0 # v2
+        with:
+          export-env: true
+        env:
+          OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_CONNECT_TOKEN }}
+          AZ_CRED: op://${{ vars.OP_ADMIN_VAULT_NAME }}/${{ vars.AZ_APPR }}/notes
+
+      - name: Sign in to Azure and the registry
+        env:
+          REGISTRY: ${{ inputs.registry }}
+          TOOLS: ${{ steps.tools.outputs.path }}
+        run: |
+          set -euo pipefail
+          client_id="$(jq -r .clientId <<<"$AZ_CRED")"
+          tenant_id="$(jq -r .tenantId <<<"$AZ_CRED")"
+          client_secret="$(jq -r .clientSecret <<<"$AZ_CRED")"
+          echo "::add-mask::$client_secret"
+          az login --service-principal --username "$client_id" --password "$client_secret" --tenant "$tenant_id" --allow-no-subscriptions --output none --only-show-errors
+          # No Docker daemon: exchange the Azure session for a registry token and store it for Crane, ORAS and Trivy.
+          token="$(az acr login --name "${REGISTRY%%.*}" --expose-token --query accessToken --output tsv --only-show-errors)"
+          echo "::add-mask::$token"
+          "$TOOLS/crane" auth login "$REGISTRY" --username 00000000-0000-0000-0000-000000000000 --password-stdin <<<"$token" >/dev/null
+
+      - name: Retrieve the built OCI image
+        if: needs.build.result == 'success'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.resolve.outputs.image-artifact }}
+          path: ${{ runner.temp }}/oci
+
+      - name: Publish the built OCI image once
+        id: push
+        if: needs.build.result == 'success'
+        env:
+          REGISTRY: ${{ inputs.registry }}
+          IMAGE: ${{ inputs.image-name }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+          ARCHIVE: ${{ runner.temp }}/oci/oci-image.tar
+          TOOLS: ${{ steps.tools.outputs.path }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo 'The build job did not report an OCI root.' >&2; exit 1; }
+          # A concurrent run may have published this source since the lookup: reuse it, never overwrite the tag.
+          existing="$(python3 "$TOOLS/registry.py" lookup "$REGISTRY" "$IMAGE" "$TAG")"
+          if [[ -n "$existing" ]]; then
+            echo "digest=$existing" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          root="$(tar -xOf "$ARCHIVE" index.json | jq -er '.manifests | select(length == 1) | .[0].digest')"
+          [[ "$root" == "$DIGEST" ]] || { echo 'The retrieved OCI image is not the built root.' >&2; exit 1; }
+          # Copy the exact OCI graph (root index, runtime manifest, attestations, blobs); the root digest cannot change.
+          "$TOOLS/oras" cp --from-oci-layout "$ARCHIVE@$DIGEST" "$REGISTRY/$IMAGE:$TAG" >/dev/null
+          [[ "$(python3 "$TOOLS/registry.py" lookup "$REGISTRY" "$IMAGE" "$TAG")" == "$DIGEST" ]] ||
+            { echo 'The registry does not identify the built root under the publication tag.' >&2; exit 1; }
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
 
       - name: Resolve content-addressed reference
         id: result
         env:
           REGISTRY: ${{ inputs.registry }}
           IMAGE: ${{ inputs.image-name }}
-          TAG: ${{ steps.plan.outputs.tag }}
-          DIGEST: ${{ steps.existing.outputs.digest || steps.build.outputs.digest }}
-          SHA: ${{ steps.plan.outputs.sha }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          DIGEST: ${{ needs.resolve.outputs.digest || steps.push.outputs.digest }}
+          SHA: ${{ needs.resolve.outputs.sha }}
           EXPECTED_SOURCE: ${{ github.server_url }}/${{ github.repository }}
           POLICY: ${{ inputs.publication-policy }}
           TOOLS: ${{ steps.tools.outputs.path }}
@@ -344,7 +496,7 @@ jobs:
           DIGEST: ${{ steps.result.outputs.digest }}
           REQUIRE_IMMUTABLE_LOCK: ${{ inputs.publication-policy == 'strict' || inputs.require-immutable-lock }}
           POLICY: ${{ inputs.publication-policy }}
-          TAG: ${{ steps.plan.outputs.tag }}
+          TAG: ${{ needs.resolve.outputs.tag }}
           TOOLS: ${{ steps.tools.outputs.path }}
         run: |
           set -euo pipefail
@@ -373,7 +525,7 @@ jobs:
           ignore-unfixed: ${{ inputs.publication-policy == 'legacy' && 'true' || 'false' }}
           ignore-file: ${{ inputs.trivy-ignore-file }}
           exit-code: ${{ (inputs.publication-policy == 'strict' || inputs.vulnerability-gate == 'block') && '1' || '0' }}
-          artifact-name: ${{ steps.plan.outputs.scan-name }}
+          artifact-name: ${{ needs.resolve.outputs.scan-name }}
           retention-days: '30'
 
       - name: Prepare the qualified publication receipt
@@ -395,7 +547,7 @@ jobs:
         if: inputs.publication-policy == 'strict'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: ${{ steps.plan.outputs.receipt-name }}
+          name: ${{ needs.resolve.outputs.receipt-name }}
           path: ${{ steps.tools.outputs.path }}/publication-receipt.json
           retention-days: 30
           if-no-files-found: error
@@ -433,9 +585,9 @@ jobs:
         if: always() && steps.result.outputs.image-ref != ''
         env:
           REF: ${{ steps.result.outputs.image-ref }}
-          TAG: ${{ steps.plan.outputs.tag }}
-          SHA: ${{ steps.plan.outputs.sha }}
-          REUSED: ${{ steps.existing.outputs.digest != '' }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          REUSED: ${{ needs.resolve.outputs.digest != '' || steps.push.outputs.digest != needs.build.outputs.digest }}
           LOCKED: ${{ steps.lock.outcome }}
           LOCK_VERIFIED: ${{ steps.lock.outputs.verified || 'false' }}
           GATE: ${{ inputs.publication-policy == 'strict' && 'block' || inputs.vulnerability-gate }}
@@ -467,4 +619,9 @@ jobs:
 
       - name: Sign out
         if: always()
-        run: az logout || true
+        env:
+          REGISTRY: ${{ inputs.registry }}
+          TOOLS: ${{ steps.tools.outputs.path }}
+        run: |
+          [[ -z "$TOOLS" ]] || "$TOOLS/crane" auth logout "$REGISTRY" >/dev/null 2>&1 || true
+          az logout || true

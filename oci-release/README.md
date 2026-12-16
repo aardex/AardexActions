@@ -8,8 +8,9 @@ An attested index points to one runnable `linux/amd64` manifest and the native B
 
 ## New consumers
 
-- Set `publication-policy: strict` on a protected default-branch push or manual run. The default private runner
-  group `aardex` is required. Set image name, Dockerfile, build context and an optional release version.
+- Set `publication-policy: strict` on a protected default-branch push or manual run. A standard GitHub-hosted
+  runner builds the image without any Azure or registry credential. The private runner group `aardex`, which has
+  no Docker daemon, is required for the registry lookup, publication, lock and scan. Set image name, Dockerfile, build context and an optional release version.
   Strict inputs use repository-relative paths and a tracked Dockerfile. Existing consumers using non-secret
   build arguments can keep their legacy policy during migration. Strict builds currently accept no build arguments.
   Supplying `NUGET_PAT` mounts it as `nuget_pat` during restore.
@@ -54,8 +55,11 @@ rollout permissions. The app identity needs registry pull access. Authentication
 
 ### How the shared checks work
 
-- **Registry.** Buildx builds and generates the evidence. The pinned Crane CLI reuses Docker login to resolve
-  the tag and read raw manifests and blobs. Buildx's formatted SBOM and provenance omit the original in-toto
+- **Registry.** Buildx builds on the hosted runner, generates the evidence and exports the complete OCI image as
+  a one-day run artifact. The private publication job checks that its root is the built digest and copies the
+  exact OCI graph with the pinned ORAS CLI, so the index, runtime manifest and attestations keep their digests.
+  An Azure CLI registry token, stored in the job's Docker configuration file, serves Crane, ORAS and Trivy
+  without a Docker daemon. The pinned Crane CLI resolves the tag and reads raw manifests and blobs. Buildx's formatted SBOM and provenance omit the original in-toto
   subjects. The small validator checks the raw statements against the executable manifest and returns exact ACR
   blob references. A new tag must give a native HEAD 404 and the matching GET missing-manifest or missing-name
   code. Other errors hold publication. Azure CLI owns the lock update and readback.
