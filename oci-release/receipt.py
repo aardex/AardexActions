@@ -26,7 +26,10 @@ def artifact_name(kind, attempt, repository):
 
 
 def verify_policy(scan, runtime_ref):
+    # A pre-publication scan of the local OCI layout counts only for the manifest digest that was then published:
+    # image_ref must name the registry runtime digest read back after publication, whatever the scan source.
     require(scan.get("scanner") == "trivy" and scan.get("scanner_version") == "v0.70.0"
+            and scan.get("source", "registry") in {"registry", "oci-layout"}
             and scan.get("image_ref") == runtime_ref
             and sorted(scan.get("severity", [])) == ["CRITICAL", "HIGH"]
             and scan.get("blocking") is True and scan.get("ignore_unfixed") is False

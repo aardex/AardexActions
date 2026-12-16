@@ -59,6 +59,13 @@ remote image for vulnerabilities and uses the same pinned Trivy and SARIF upload
 Set `severity` explicitly when adopting a release policy. Set `ignore-unfixed` to
 `true` only if that policy excludes unfixed vulnerabilities.
 
+To scan an image before it is published, also set `image-layout` to a local OCI image
+layout directory. `image-ref` still names the intended registry repository and the
+manifest digest. The action serves Trivy that one manifest, after checking that its
+bytes hash to the digest. The result is accepted only when Trivy reports that path and
+that manifest's config digest. The recorded policy states `source: oci-layout`
+(otherwise `registry`). No registry login is needed in this mode.
+
 Image mode accepts the same explicit config and ignore inputs. Use Docker login for
 registry authentication and action inputs for policy. Pre-existing `TRIVY_*`
 environment variables are rejected. For exceptions, use the existing Trivy YAML

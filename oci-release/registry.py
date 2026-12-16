@@ -54,25 +54,44 @@ CRANE_CHECKSUMS = {
     ("Darwin", "arm64"): "2231fc8df8806d20d680ff1225db44e095a55dd6ac1ae8eced4faf4b278b78fb",
 }
 CRANE = Path(__file__).with_name("crane")
+# ORAS copies an OCI image layout to the registry as the exact same graph: root digest and attestations are kept.
+ORAS_VERSION = "1.4.0"
+ORAS_CHECKSUMS = {
+    ("Linux", "x86_64"): "d8e1dce2fd8ce996f1d901845b688eb0cf505a6082897606f053825bb47935d1",
+    ("Linux", "arm64"): "0791fc200831563e498638d30e8ee8aac20ad1da2610760120fe3f770e12a8a4",
+    ("Darwin", "x86_64"): "17d5c1b435023fe86c3a36bfbf048ac352c61484350c5250ce31131f104a2802",
+    ("Darwin", "arm64"): "0a7f499bb28793a97bd0939de8654607e753ff6082fd72697a700868b9cdab53",
+}
+ORAS = Path(__file__).with_name("oras")
+
+
+def install(binary, url, checksums, member):
+    system, arch = platform.system(), platform.machine().replace("aarch64", "arm64")
+    checksum = checksums.get((system, arch))
+    require(checksum, f"No supported {binary.name} binary for this runner.")
+    archive = binary.with_suffix(".tar.gz")
+    try:
+        subprocess.run(["curl", "-fsSL", "--retry", "2", "--max-time", "60", url(system, arch), "-o", str(archive)],
+                       check=True)
+        require(sha256(archive.read_bytes()) == "sha256:" + checksum, f"{binary.name} release checksum mismatch.")
+        with tarfile.open(archive, "r:gz") as payload:
+            with payload.extractfile(member) as content:
+                binary.write_bytes(content.read())
+        binary.chmod(0o700)
+    finally:
+        archive.unlink(missing_ok=True)
 
 
 def install_crane():
-    system, arch = platform.system(), platform.machine().replace("aarch64", "arm64")
-    checksum = CRANE_CHECKSUMS.get((system, arch))
-    require(checksum, "No supported Crane binary for this runner.")
-    archive = CRANE.with_suffix(".tar.gz")
-    try:
-        url = f"https://github.com/google/go-containerregistry/releases/download/{CRANE_VERSION}"
-        release = f"go-containerregistry_{system}_{arch}.tar.gz"
-        subprocess.run(["curl", "-fsSL", "--retry", "2", "--max-time", "60",
-                        f"{url}/{release}", "-o", str(archive)], check=True)
-        require(sha256(archive.read_bytes()) == "sha256:" + checksum, "Crane release checksum mismatch.")
-        with tarfile.open(archive, "r:gz") as payload:
-            with payload.extractfile("crane") as binary:
-                CRANE.write_bytes(binary.read())
-        CRANE.chmod(0o700)
-    finally:
-        archive.unlink(missing_ok=True)
+    install(CRANE, lambda system, arch: "https://github.com/google/go-containerregistry/releases/download/"
+            f"{CRANE_VERSION}/go-containerregistry_{system}_{arch}.tar.gz", CRANE_CHECKSUMS, "crane")
+
+
+def install_tools():
+    install_crane()
+    oras_arch = {"x86_64": "amd64", "arm64": "arm64"}
+    install(ORAS, lambda system, arch: "https://github.com/oras-project/oras/releases/download/"
+            f"v{ORAS_VERSION}/oras_{ORAS_VERSION}_{system.lower()}_{oras_arch[arch]}.tar.gz", ORAS_CHECKSUMS, "oras")
 
 
 class Registry:
@@ -108,6 +127,24 @@ class Registry:
 
     def descriptor(self, kind, item):
         return self.get(kind, item.get("digest"))[1]
+
+
+class Layout(Registry):
+    """Read the same OCI graph from a local image layout before publication."""
+
+    def __init__(self, host, repository, directory, root):
+        super().__init__(host, repository)
+        self.directory = Path(directory)
+        index = json.loads((self.directory / "index.json").read_bytes())
+        manifests = index.get("manifests") or []
+        require(len(manifests) == 1 and manifests[0].get("digest") == root,
+                "The OCI layout does not contain exactly the built root.")
+
+    def get(self, kind, reference):
+        require(isinstance(reference, str) and re.fullmatch(DIGEST, reference), "Invalid OCI descriptor digest.")
+        data = (self.directory / "blobs" / "sha256" / reference.removeprefix("sha256:")).read_bytes()
+        require(sha256(data) == reference, "OCI layout bytes do not match the requested digest.")
+        return reference, json.loads(data)
 
 
 def source_url(value):
@@ -248,6 +285,9 @@ def main(args):
     if args == ["install-crane"]:
         install_crane()
         return
+    if args == ["install-tools"]:
+        install_tools()
+        return
     command, host, repository, reference, *options = args
     require(re.fullmatch(REGISTRY, host) and re.fullmatch(REPOSITORY, repository),
             "Invalid ACR repository.")
@@ -264,6 +304,12 @@ def main(args):
         require(properties.get("digest") == reference and attributes.get("readEnabled") is True
                 and attributes.get("writeEnabled") is False and attributes.get("deleteEnabled") is False,
                 "ACR did not confirm readable, immutable attributes for the expected root.")
+        return
+    if command == "inspect-layout":
+        require(re.fullmatch(DIGEST, reference), "Invalid OCI root digest.")
+        source, expected_sha, policy, directory = options
+        print(json.dumps(inspect(Layout(host, repository, directory, reference), reference, source, expected_sha,
+                                 policy == "strict"), separators=(",", ":")))
         return
     registry = Registry(host, repository)
     if command == "lookup":

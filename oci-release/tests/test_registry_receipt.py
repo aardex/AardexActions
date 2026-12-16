@@ -276,3 +276,17 @@ class PublicationReceipt(unittest.TestCase):
             with self.subTest(mutation=mutation):
                 with self.assertRaisesRegex(ValueError, "strict policy"):
                     receipt.verify_policy({**scan, **mutation}, scan["image_ref"])
+
+
+class LayoutScanPolicy(unittest.TestCase):
+    def test_layout_scan_counts_only_for_the_published_runtime(self):
+        runtime = "acradxinframgmeun.azurecr.io/mma-backend-api@sha256:" + "b" * 64
+        scan = {"image_ref": runtime, "source": "oci-layout", "scanner": "trivy", "scanner_version": "v0.70.0",
+                "severity": ["HIGH", "CRITICAL"], "ignore_unfixed": False, "blocking": True,
+                "config_digest": None, "ignore_digest": None, "report_digest": "sha256:" + "c" * 64}
+        receipt.verify_policy(scan, runtime)
+        receipt.verify_policy({k: v for k, v in scan.items() if k != "source"}, runtime)
+        for mutation, ref in [({}, runtime[:-1] + "d"), ({"source": "local"}, runtime)]:
+            with self.subTest(mutation=mutation, ref=ref):
+                with self.assertRaisesRegex(ValueError, "strict policy"):
+                    receipt.verify_policy({**scan, **mutation}, ref)
