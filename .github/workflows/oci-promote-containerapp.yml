@@ -169,7 +169,7 @@ jobs:
           set -euo pipefail
           [[ "$TOOLS_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo 'Reusable workflow SHA is unavailable.' >&2; exit 1; }
           directory="$(mktemp -d "$RUNNER_TEMP/en45.XXXXXXXX")"
-          for file in registry.py receipt.py; do
+          for file in registry.py receipt.py aca-rollout.sh; do
             curl --fail --silent --show-error --retry 2 --max-time 30 \
               "https://raw.githubusercontent.com/aardex/AardexActions/$TOOLS_SHA/oci-release/$file" --output "$directory/$file"
           done
@@ -234,82 +234,25 @@ jobs:
             echo "runtime-digest=$(jq -er .runtime_digest <<<"$artifact")"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Roll out the digest and wait for health
+      - name: Roll out the digest, qualify it and restore on failure
         id: rollout
         env:
           IMAGE_REF: ${{ inputs.image-ref }}
-          REGISTRY: ${{ steps.ref.outputs.registry }}
-          APPS: ${{ inputs.container-apps }}
+          APPS_INPUT: ${{ inputs.container-apps }}
           RESOURCE_GROUP: ${{ inputs.resource-group || vars.AZ_RG }}
           AZ_ENV: ${{ vars.AZ_ENV }}
           WAIT_FOR_REPLICAS: ${{ inputs.wait-for-replicas }}
+          TOOLS: ${{ steps.tools.outputs.path }}
         run: |
           set -euo pipefail
           [[ -n "$RESOURCE_GROUP" ]] || { echo 'No resource group (input or AZ_RG).' >&2; exit 1; }
-          results='[]'
-          apps=()
-          while IFS= read -r app; do apps+=("$app"); done < <(printf '%s\n' "$APPS" | sed -e 's/[[:space:]]*$//' -e '/^[[:space:]]*$/d' -e "s/\${AZ_ENV}/$AZ_ENV/g")
-          [[ "${#apps[@]}" -gt 0 ]] || { echo 'No Container Apps given.' >&2; exit 1; }
-
-          # Snapshot all apps before any mutation, then retain each transition even if a command fails.
-          save_results() { echo "apps=$results" >> "$GITHUB_OUTPUT"; }
-          for app in "${apps[@]}"; do
-            servers="$(az containerapp show -n "$app" -g "$RESOURCE_GROUP" --query 'properties.configuration.registries[].server' -o tsv --only-show-errors)"
-            grep -qxF "$REGISTRY" <<<"$servers" || {
-              echo "$app has no registry entry for $REGISTRY. Apply the workload Terraform that grants AcrPull and configures the shared registry first." >&2
-              exit 1
-            }
-            previous_revision="$(az containerapp show -n "$app" -g "$RESOURCE_GROUP" --query properties.latestRevisionName -o tsv --only-show-errors)"
-            previous_image="$(az containerapp show -n "$app" -g "$RESOURCE_GROUP" --query 'properties.template.containers[0].image' -o tsv --only-show-errors)"
-            results="$(jq -c --arg app "$app" --arg pr "$previous_revision" --arg pi "$previous_image" \
-              '. + [{app:$app, previous_revision:$pr, previous_image:$pi, revision:"", health:"", replicas:"", status:"pending"}]' <<<"$results")"
-            save_results
-          done
-
-          index=0
-          for app in "${apps[@]}"; do
-            show() { az containerapp show -n "$app" -g "$RESOURCE_GROUP" --query "$1" -o tsv --only-show-errors; }
-            previous_revision="$(jq -r --argjson i "$index" '.[$i].previous_revision' <<<"$results")"
-            previous_image="$(jq -r --argjson i "$index" '.[$i].previous_image' <<<"$results")"
-            results="$(jq -c --argjson i "$index" '.[$i].status = "updating"' <<<"$results")"
-            save_results
-            az containerapp update -n "$app" -g "$RESOURCE_GROUP" --image "$IMAGE_REF" --only-show-errors --output none
-
-            new_revision="$(show properties.latestRevisionName)"
-            results="$(jq -c --argjson i "$index" --arg revision "$new_revision" '.[$i].revision = $revision | .[$i].status = "updated"' <<<"$results")"
-            save_results
-            new_image="$(show 'properties.template.containers[0].image')"
-            [[ "$new_image" == "$IMAGE_REF" ]] || { echo "$app did not retain $IMAGE_REF." >&2; exit 1; }
-            if [[ "$previous_image" != "$IMAGE_REF" && "$new_revision" == "$previous_revision" ]]; then
-              echo "$app did not create a revision for the new digest." >&2
-              exit 1
-            fi
-
-            healthy=false
-            for _ in $(seq 1 60); do
-              rev() { az containerapp revision show -n "$app" -g "$RESOURCE_GROUP" --revision "$new_revision" --query "$1" -o tsv --only-show-errors; }
-              provisioning="$(rev properties.provisioningState)"
-              health="$(rev properties.healthState)"
-              replicas="$(az containerapp replica count -n "$app" -g "$RESOURCE_GROUP" --revision "$new_revision" -o tsv --only-show-errors || echo 0)"
-              results="$(jq -c --argjson i "$index" --arg p "$provisioning" --arg h "$health" --arg r "$replicas" \
-                '.[$i].provisioning = $p | .[$i].health = $h | .[$i].replicas = $r' <<<"$results")"
-              save_results
-              if [[ "$provisioning" == 'Failed' || "$health" == 'Unhealthy' ]]; then
-                echo "$app revision $new_revision failed: provisioning=$provisioning health=$health. Previous image: $previous_image" >&2
-                exit 1
-              fi
-              if [[ "$provisioning" == 'Provisioned' && "$health" == 'Healthy' ]] && \
-                 { [[ "$WAIT_FOR_REPLICAS" != 'true' ]] || [[ "$replicas" =~ ^[1-9][0-9]*$ ]]; }; then
-                healthy=true
-                break
-              fi
-              sleep 10
-            done
-            "$healthy" || { echo "$app revision $new_revision was not healthy within 10 minutes. Previous image: $previous_image" >&2; exit 1; }
-            results="$(jq -c --argjson i "$index" '.[$i].status = "healthy"' <<<"$results")"
-            save_results
-            index=$((index + 1))
-          done
+          export RESULTS="$RUNNER_TEMP/rollout-results.json"
+          APPS="$(printf '%s\n' "$APPS_INPUT" | sed -e '/^[[:space:]]*$/d' -e "s/\${AZ_ENV}/$AZ_ENV/g")"
+          export APPS
+          status=0
+          bash "$TOOLS/aca-rollout.sh" || status=$?
+          echo "apps=$(jq -c . "$RESULTS" 2>/dev/null || echo '[]')" >> "$GITHUB_OUTPUT"
+          exit "$status"
 
       - name: Write the promotion record
         id: record
@@ -348,9 +291,9 @@ jobs:
             echo "- Image: \`$IMAGE_REF\` (source \`$REVISION\`)"
             echo "- Approvals: \`$(jq -c . <<<"$APPROVALS")\`"
             echo
-            echo '| App | Status | Previous image | New revision | Health | Replicas |'
+            echo '| App | Status | Previous revision | Candidate revision | Health | Restoration |'
             echo '| --- | --- | --- | --- | --- | --- |'
-            jq -r '.[] | "| \(.app) | \(.status) | `\(.previous_image)` | `\(.revision)` | \(.health) | \(.replicas) |"' <<<"$APPS"
+            jq -r '.[] | "| \(.app) | \(.status) | `\(.previous_revision)` | `\(.revision)` | \(.health) | \(.restoration.outcome // "not needed") \(.restoration.revision // "") |"' <<<"$APPS"
             echo
             echo 'Rollback: rerun this workflow for this environment with a previous image-ref above.'
           } >> "$GITHUB_STEP_SUMMARY"
