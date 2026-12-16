@@ -61,6 +61,13 @@ on:
         required: false
         type: boolean
         default: false
+      approval-pr:
+        description: >-
+          Merged operation PR whose reviewed .github/production record authorizes this exact promotion or rollback
+          (GitHub Team private repositories, where Environment required reviewers are unavailable)
+        required: false
+        type: string
+        default: ''
       wait-for-replicas:
         description: Require at least one running replica of the new revision (disable for scale-to-zero apps)
         required: false
@@ -148,14 +155,28 @@ jobs:
           REQUIRED: ${{ inputs.require-approval || inputs.promotion-policy == 'historical-rollback' }}
           ENVIRONMENT: ${{ inputs.environment }}
           RUN_URL: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/approvals
+          APPROVAL_PR: ${{ inputs.approval-pr }}
+          IMAGE_REF: ${{ inputs.image-ref }}
+          OPERATION: ${{ inputs.promotion-policy == 'historical-rollback' && 'rollback' || 'promote' }}
+          # The pinned actionlint predates GitHub.com's reusable-workflow job identity fields.
+          TOOLS_SHA: ${{ fromJSON(toJSON(job)).workflow_sha }}
         run: |
           set -euo pipefail
           approvals="$(gh api "$RUN_URL" | jq -c --arg env "$ENVIRONMENT" \
             '[.[] | select(.state == "approved") | select(any(.environments[]; (.name | ascii_downcase) == ($env | ascii_downcase))) | {user: .user.login, comment: .comment}]')"
+          if [[ -n "$APPROVAL_PR" ]]; then
+            [[ "$APPROVAL_PR" =~ ^[0-9]+$ && "$TOOLS_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo 'Invalid approval PR or tools revision.' >&2; exit 1; }
+            verifier="$(mktemp "$RUNNER_TEMP/operation-approval.XXXXXXXX.py")"
+            curl --fail --silent --show-error --retry 2 --max-time 30 --output "$verifier" \
+              "https://raw.githubusercontent.com/aardex/AardexActions/$TOOLS_SHA/release-management/operation_approval.py"
+            record="$(python3 "$verifier" --pr "$APPROVAL_PR" --operation "$OPERATION" \
+              --environment "$ENVIRONMENT" --artifact "$IMAGE_REF")"
+            approvals="$(jq -c --argjson env "$approvals" '$env + [.approvals[] | {user, comment: ("operation PR #\(.pr) " + .record)}]' <<<"$record")"
+          fi
           echo "approvals=$approvals" >> "$GITHUB_OUTPUT"
           if [[ "$REQUIRED" == 'true' && "$(jq length <<<"$approvals")" -lt 1 ]]; then
             echo "No recorded human approval for environment '$ENVIRONMENT' in this run." >&2
-            echo 'Configure required reviewers on the GitHub Environment; promotion stops before any change.' >&2
+            echo 'Pass approval-pr (reviewed operation record) or configure Environment reviewers; promotion stops before any change.' >&2
             exit 1
           fi
 

@@ -1,0 +1,43 @@
+name: Production operation approval
+description: >-
+  Fail unless a merged operation PR, approved at its exact head by a human other than its author and the operator,
+  records this exact Production operation and artifact (saved plan ID or image digest). Reuses the Managed Release
+  PR-approval model for GitHub Team private repositories, which lack Environment required reviewers.
+inputs:
+  approval-pr:
+    description: Merged operation PR number
+    required: true
+  operation:
+    description: promote, rollback or apply
+    required: true
+  environment:
+    description: Target environment recorded in the operation record (for example prod)
+    required: true
+  artifact:
+    description: Exact image reference with digest, or saved Terraform plan ID
+    required: true
+  github-token:
+    description: Token with pull-requests:read and contents:read
+    required: false
+    default: ${{ github.token }}
+outputs:
+  record:
+    description: JSON verification result (operation, artifact, PR, merge SHA, approvers)
+    value: ${{ steps.verify.outputs.record }}
+runs:
+  using: composite
+  steps:
+    - id: verify
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        APPROVAL_PR: ${{ inputs.approval-pr }}
+        OPERATION: ${{ inputs.operation }}
+        ENVIRONMENT: ${{ inputs.environment }}
+        ARTIFACT: ${{ inputs.artifact }}
+      run: |
+        set -euo pipefail
+        record="$(python3 "$GITHUB_ACTION_PATH/../release-management/operation_approval.py" --pr "$APPROVAL_PR" \
+          --operation "$OPERATION" --environment "$ENVIRONMENT" --artifact "$ARTIFACT")"
+        echo "record=$record" >> "$GITHUB_OUTPUT"
+        jq -r '"Approved \(.operation) of \(.artifact) via operation PR #\(.pr) by \([.approvals[].user]|join(", "))"' <<<"$record" >> "$GITHUB_STEP_SUMMARY"
