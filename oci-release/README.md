@@ -55,9 +55,14 @@ rollout permissions. The app identity needs registry pull access. Authentication
 
 ### How the shared checks work
 
-- **Registry.** Buildx builds on the hosted runner, generates the evidence and exports the complete OCI image as
-  a one-day run artifact. The private publication job checks that its root is the built digest and copies the
-  exact OCI graph with the pinned ORAS CLI, so the index, runtime manifest and attestations keep their digests.
+- **Registry.** Buildx builds on the hosted runner, generates the evidence and exports the complete OCI image.
+  The hosted job runs the same strict inspection on the local layout, then the blocking Trivy scan of its
+  runtime manifest. Only after both pass does it hand the image on as a one-day run artifact. The private
+  publication job checks that the archive's root is the built digest and that the scan evidence names the
+  archive's runtime manifest. It then copies the exact OCI graph with the pinned ORAS CLI, so the index,
+  runtime manifest and attestations keep their digests. It does not scan again. The receipt accepts the
+  layout scan only for the runtime digest read back from the registry. An image already published for the
+  source is requalified by a remote scan of its own digest; scan evidence never carries to another manifest.
   An Azure CLI registry token, stored in the job's Docker configuration file, serves Crane, ORAS and Trivy
   without a Docker daemon. The pinned Crane CLI resolves the tag and reads raw manifests and blobs. Buildx's formatted SBOM and provenance omit the original in-toto
   subjects. The small validator checks the raw statements against the executable manifest and returns exact ACR
@@ -72,7 +77,8 @@ rollout permissions. The app identity needs registry pull access. Authentication
   Another job in the trusted stage run, including a compromised action or dependency with artifact-upload
   access, could fabricate a receipt in that run. Keep the stage small. Protected workflow changes, reviewed
   pins, private runner access and environment approval are the existing controls.
-- **Scan.** Trivy supplies the SARIF target, digest and findings. Keep the report private and use it to inspect a
+- **Scan.** Trivy supplies the SARIF target, the identity (registry digest, or the local layout path and
+  config digest) and findings. Keep the report private and use it to inspect a
   held publication. For optional exceptions, the existing runner yq parses the native YAML. One literal
   tracked filename, scoped paths and an expiry prevent an unintended or indefinite override. Trivy applies
   the suppression and expiry.

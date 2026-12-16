@@ -253,14 +253,34 @@ class Publish(Step):
         for job in ['resolve', 'publish']:
             self.assertIn('{"group":"aardex"}', jobs[job]['runs-on'])
 
-    def push(self, lookups, archive_root=DIGEST):
+    def test_blocking_scan_precedes_the_hand_off_and_is_not_repeated(self):
+        jobs = yaml.safe_load((ROOT / '.github' / 'workflows' / self.WF).read_text())['jobs']
+        names = [item.get('name') for item in jobs['build']['steps']]
+        scan = names.index('Scan the exported runtime manifest before publication')
+        self.assertLess(names.index('Inspect the exported OCI image'), scan)
+        self.assertLess(scan, names.index('Hand the qualified OCI image to the publication job'))
+        step = jobs['build']['steps'][scan]
+        self.assertEqual('./.en45-actions/trivy-scan', step['uses'])
+        self.assertEqual('${{ runner.temp }}/oci-layout', step['with']['image-layout'])
+        self.assertIn('tags', next(item for item in jobs['build']['steps'] if item.get('id') == 'build')['with'])
+        scans = [item for item in jobs['publish']['steps'] if 'trivy-scan' in str(item.get('uses', ''))]
+        self.assertEqual(1, len(scans))
+        self.assertIn("needs.build.result == 'skipped'", scans[0]['if'])
+
+    def push(self, lookups, archive_root=DIGEST, runtime=DIGEST, scanned=DIGEST, scan_required='true'):
         archive = self.dir / 'oci-image.tar'
         (self.dir / 'index.json').write_text(json.dumps({'manifests': [{'digest': archive_root}]}))
         subprocess.run(['tar', '-cf', str(archive), '-C', str(self.dir), 'index.json'], check=True)
         state = self.dir / 'lookups'
         state.write_text('\n'.join(lookups))
         (self.dir / 'registry.py').write_text(
+            "import json, sys\n"
             "from pathlib import Path\n"
+            "if sys.argv[1] == 'inspect-layout':\n"
+            "    root = json.loads((Path(sys.argv[8]) / 'index.json').read_text())['manifests'][0]['digest']\n"
+            "    assert root == sys.argv[4], 'root'\n"
+            f"    print(json.dumps({{'runtime_digest': {runtime!r}}}))\n"
+            "    sys.exit(0)\n"
             f"state = Path({str(state)!r})\n"
             "lines = state.read_text().split('\\n')\n"
             "print(lines[0])\n"
@@ -271,7 +291,9 @@ class Publish(Step):
         (self.dir / 'oras').chmod(0o755)
         result = self.run_step(self.WF, 'Publish the built OCI image once', REGISTRY=REGISTRY,
                                IMAGE='mma-backend-api', TAG='fixture', DIGEST=DIGEST, ARCHIVE=str(archive),
-                               TOOLS=str(self.dir))
+                               TOOLS=str(self.dir), RUNTIME=DIGEST, LAYOUT=str(self.dir / 'layout'),
+                               SCAN_POLICY=json.dumps({'image_ref': f'{REGISTRY}/mma-backend-api@{scanned}'}),
+                               SCAN_REQUIRED=scan_required, SHA=SHA, EXPECTED_SOURCE=REPO_URL, POLICY='strict')
         return result, calls.read_text().splitlines()
 
     def test_publication_copies_only_the_built_root_once(self):
@@ -280,6 +302,16 @@ class Publish(Step):
         self.assertEqual([f'cp --from-oci-layout {self.dir}/oci-image.tar@{DIGEST} {REGISTRY}/mma-backend-api:fixture'],
                          calls)
         self.assertEqual(DIGEST, self.outputs()['digest'])
+
+    def test_publication_requires_scan_evidence_for_the_contained_manifest(self):
+        other = 'sha256:' + 'c' * 64
+        for kwargs in [{'scanned': other}, {'runtime': other}]:
+            with self.subTest(**kwargs):
+                self.output.write_text('')
+                result, calls = self.push(['', DIGEST], **kwargs)
+                self.assertNotEqual(0, result.returncode)
+                self.assertEqual([], calls)
+                self.assertEqual({}, self.outputs())
 
     def test_publication_reuses_a_concurrent_root_and_rejects_another_archive(self):
         other = 'sha256:' + 'c' * 64

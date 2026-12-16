@@ -129,6 +129,24 @@ class Registry:
         return self.get(kind, item.get("digest"))[1]
 
 
+class Layout(Registry):
+    """Read the same OCI graph from a local image layout before publication."""
+
+    def __init__(self, host, repository, directory, root):
+        super().__init__(host, repository)
+        self.directory = Path(directory)
+        index = json.loads((self.directory / "index.json").read_bytes())
+        manifests = index.get("manifests") or []
+        require(len(manifests) == 1 and manifests[0].get("digest") == root,
+                "The OCI layout does not contain exactly the built root.")
+
+    def get(self, kind, reference):
+        require(isinstance(reference, str) and re.fullmatch(DIGEST, reference), "Invalid OCI descriptor digest.")
+        data = (self.directory / "blobs" / "sha256" / reference.removeprefix("sha256:")).read_bytes()
+        require(sha256(data) == reference, "OCI layout bytes do not match the requested digest.")
+        return reference, json.loads(data)
+
+
 def source_url(value):
     if not isinstance(value, str):
         return ""
@@ -286,6 +304,12 @@ def main(args):
         require(properties.get("digest") == reference and attributes.get("readEnabled") is True
                 and attributes.get("writeEnabled") is False and attributes.get("deleteEnabled") is False,
                 "ACR did not confirm readable, immutable attributes for the expected root.")
+        return
+    if command == "inspect-layout":
+        require(re.fullmatch(DIGEST, reference), "Invalid OCI root digest.")
+        source, expected_sha, policy, directory = options
+        print(json.dumps(inspect(Layout(host, repository, directory, reference), reference, source, expected_sha,
+                                 policy == "strict"), separators=(",", ":")))
         return
     registry = Registry(host, repository)
     if command == "lookup":

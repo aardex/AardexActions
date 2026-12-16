@@ -295,10 +295,16 @@ jobs:
     if: needs.resolve.outputs.digest == ''
     # Standard hosted runner: BuildKit needs a Docker daemon, which the private ACI runners cannot provide.
     # This job holds no Azure or registry credential; only the optional read-only NuGet token is mounted.
+    # The blocking image scan runs here, on the exported runtime manifest, before anything is handed on.
     runs-on: ubuntu-latest
     timeout-minutes: 60
     outputs:
       digest: ${{ steps.export.outputs.digest }}
+      runtime-digest: ${{ steps.layout.outputs.runtime-digest }}
+      scan-policy: ${{ steps.scan.outputs.image-policy }}
+      scan-result: ${{ steps.scan.outputs.image-result }}
+      report-id: ${{ steps.scan.outputs.report-artifact-id }}
+      report-digest: ${{ steps.scan.outputs.report-artifact-digest }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -361,7 +367,55 @@ jobs:
           [[ "$root" == "$DIGEST" ]] || { echo 'The exported OCI layout does not contain the built root.' >&2; exit 1; }
           echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
 
-      - name: Hand the OCI image to the publication job
+      - name: Load EN-45 tools at the reusable workflow revision
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: aardex/AardexActions
+          # The pinned actionlint predates GitHub.com's reusable-workflow job identity fields.
+          ref: ${{ fromJSON(toJSON(job)).workflow_sha }}
+          path: .en45-actions
+          persist-credentials: false
+
+      - name: Inspect the exported OCI image
+        id: layout
+        env:
+          ARCHIVE: ${{ runner.temp }}/oci-image.tar
+          LAYOUT: ${{ runner.temp }}/oci-layout
+          REGISTRY: ${{ inputs.registry }}
+          IMAGE: ${{ inputs.image-name }}
+          DIGEST: ${{ steps.export.outputs.digest }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          EXPECTED_SOURCE: ${{ github.server_url }}/${{ github.repository }}
+          POLICY: ${{ inputs.publication-policy }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$LAYOUT"
+          tar -xf "$ARCHIVE" -C "$LAYOUT"
+          # The same validator as after publication: runtime, labels and, when strict, SBOM and provenance.
+          artifact="$(python3 .en45-actions/oci-release/registry.py inspect-layout \
+            "$REGISTRY" "$IMAGE" "$DIGEST" "$EXPECTED_SOURCE" "$SHA" "$POLICY" "$LAYOUT")"
+          runtime="$(jq -er .runtime_digest <<<"$artifact")"
+          {
+            echo "runtime-digest=$runtime"
+            echo "runtime-ref=$REGISTRY/$IMAGE@$runtime"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Scan the exported runtime manifest before publication
+        id: scan
+        if: inputs.publication-policy == 'strict' || inputs.vulnerability-gate != 'off'
+        uses: ./.en45-actions/trivy-scan
+        with:
+          scan-type: image
+          image-ref: ${{ steps.layout.outputs.runtime-ref }}
+          image-layout: ${{ runner.temp }}/oci-layout
+          severity: HIGH,CRITICAL
+          ignore-unfixed: ${{ inputs.publication-policy == 'legacy' && 'true' || 'false' }}
+          ignore-file: ${{ inputs.trivy-ignore-file }}
+          exit-code: ${{ (inputs.publication-policy == 'strict' || inputs.vulnerability-gate == 'block') && '1' || '0' }}
+          artifact-name: ${{ needs.resolve.outputs.scan-name }}
+          retention-days: '30'
+
+      - name: Hand the qualified OCI image to the publication job
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ needs.resolve.outputs.image-artifact }}
@@ -441,11 +495,29 @@ jobs:
           IMAGE: ${{ inputs.image-name }}
           TAG: ${{ needs.resolve.outputs.tag }}
           DIGEST: ${{ needs.build.outputs.digest }}
+          RUNTIME: ${{ needs.build.outputs.runtime-digest }}
+          SCAN_POLICY: ${{ needs.build.outputs.scan-policy }}
+          SCAN_REQUIRED: ${{ inputs.publication-policy == 'strict' || inputs.vulnerability-gate != 'off' }}
           ARCHIVE: ${{ runner.temp }}/oci/oci-image.tar
+          LAYOUT: ${{ runner.temp }}/oci-layout
+          SHA: ${{ needs.resolve.outputs.sha }}
+          EXPECTED_SOURCE: ${{ github.server_url }}/${{ github.repository }}
+          POLICY: ${{ inputs.publication-policy }}
           TOOLS: ${{ steps.tools.outputs.path }}
         run: |
           set -euo pipefail
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo 'The build job did not report an OCI root.' >&2; exit 1; }
+          # The scan evidence must name the executable manifest contained in this exact OCI image.
+          mkdir -p "$LAYOUT"
+          tar -xf "$ARCHIVE" -C "$LAYOUT"
+          artifact="$(python3 "$TOOLS/registry.py" inspect-layout \
+            "$REGISTRY" "$IMAGE" "$DIGEST" "$EXPECTED_SOURCE" "$SHA" "$POLICY" "$LAYOUT")"
+          runtime="$(jq -er .runtime_digest <<<"$artifact")"
+          [[ "$runtime" == "$RUNTIME" ]] || { echo 'The retrieved OCI image is not the scanned image.' >&2; exit 1; }
+          if [[ "$SCAN_REQUIRED" == true ]]; then
+            [[ "$(jq -er .image_ref <<<"$SCAN_POLICY")" == "$REGISTRY/$IMAGE@$runtime" ]] ||
+              { echo 'The scan evidence does not name this executable manifest.' >&2; exit 1; }
+          fi
           # A concurrent run may have published this source since the lookup: reuse it, never overwrite the tag.
           existing="$(python3 "$TOOLS/registry.py" lookup "$REGISTRY" "$IMAGE" "$TAG")"
           if [[ -n "$existing" ]]; then
@@ -514,10 +586,28 @@ jobs:
             echo 'verified=true' >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Scan the published runtime digest
+      # A first-time publication carries the build job's pre-publication scan. Only an image that was
+      # already published is requalified, by a remote scan of its own runtime digest.
+      - name: Check out the source for requalification exceptions
+        if: needs.build.result == 'skipped' && (inputs.publication-policy == 'strict' || inputs.vulnerability-gate != 'off')
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+
+      - name: Load the scan action at the reusable workflow revision
+        if: needs.build.result == 'skipped' && (inputs.publication-policy == 'strict' || inputs.vulnerability-gate != 'off')
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: aardex/AardexActions
+          ref: ${{ fromJSON(toJSON(job)).workflow_sha }}
+          path: .en45-actions
+          persist-credentials: false
+
+      - name: Requalify the published runtime digest
         id: scan
-        if: inputs.publication-policy == 'strict' || inputs.vulnerability-gate != 'off'
-        uses: aardex/AardexActions/trivy-scan@334532984ca8450e7736e31e7b4fbad4009fa4be
+        if: needs.build.result == 'skipped' && (inputs.publication-policy == 'strict' || inputs.vulnerability-gate != 'off')
+        uses: ./.en45-actions/trivy-scan
         with:
           scan-type: image
           image-ref: ${{ steps.result.outputs.runtime-ref }}
@@ -535,10 +625,10 @@ jobs:
           IMAGE_REF: ${{ steps.result.outputs.image-ref }}
           INSPECTION: ${{ steps.result.outputs.inspection }}
           LOCK_VERIFIED: ${{ steps.lock.outputs.verified }}
-          SCAN_POLICY: ${{ steps.scan.outputs.image-policy }}
-          SCAN_RESULT: ${{ steps.scan.outputs.image-result }}
-          REPORT_ID: ${{ steps.scan.outputs.report-artifact-id }}
-          REPORT_DIGEST: ${{ steps.scan.outputs.report-artifact-digest }}
+          SCAN_POLICY: ${{ needs.build.outputs.scan-policy || steps.scan.outputs.image-policy }}
+          SCAN_RESULT: ${{ needs.build.outputs.scan-result || steps.scan.outputs.image-result }}
+          REPORT_ID: ${{ needs.build.outputs.report-id || steps.scan.outputs.report-artifact-id }}
+          REPORT_DIGEST: ${{ needs.build.outputs.report-digest || steps.scan.outputs.report-artifact-digest }}
           PUBLISHER_SHA: ${{ steps.tools.outputs.sha }}
         run: RECEIPT="$TOOLS/publication-receipt.json" python3 "$TOOLS/receipt.py" create
 
@@ -562,7 +652,7 @@ jobs:
           LOCK_REQUIRED: ${{ inputs.require-immutable-lock }}
           LOCK_VERIFIED: ${{ steps.lock.outputs.verified }}
           GATE: ${{ inputs.vulnerability-gate }}
-          SCAN_RESULT: ${{ steps.scan.outputs.image-result }}
+          SCAN_RESULT: ${{ needs.build.outputs.scan-result || steps.scan.outputs.image-result }}
           ARTIFACT_ID: ${{ steps.receipt.outputs.artifact-id }}
         run: |
           set -euo pipefail
@@ -591,7 +681,7 @@ jobs:
           LOCKED: ${{ steps.lock.outcome }}
           LOCK_VERIFIED: ${{ steps.lock.outputs.verified || 'false' }}
           GATE: ${{ inputs.publication-policy == 'strict' && 'block' || inputs.vulnerability-gate }}
-          SCAN: ${{ steps.scan.outputs.image-result }}
+          SCAN: ${{ needs.build.outputs.scan-result || steps.scan.outputs.image-result }}
           QUALIFIED: ${{ steps.qualified.outcome }}
           RECEIPT: ${{ steps.qualified.outputs.publication-receipt }}
         run: |

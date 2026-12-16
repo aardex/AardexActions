@@ -44,19 +44,52 @@ def validate_ignore(value):
         date.fromisoformat(item["expired_at"])  # Trivy applies the expiry itself.
 
 
-def classify(report, outcome, image_ref):
+MANIFESTS = {"application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"}
+
+
+def prepare_layout(layout, image_ref, directory):
+    """Expose only the image-ref manifest of a local OCI layout to Trivy and return its config digest."""
+    expected = image_ref.rsplit("@", 1)[1]
+    blobs = Path(layout).resolve(strict=True) / "blobs"
+    data = (blobs / "sha256" / expected.removeprefix("sha256:")).read_bytes()
+    if digest_bytes(data) != expected:
+        raise ValueError("The OCI layout manifest does not match image-ref.")
+    manifest = json.loads(data)
+    media_type = manifest.get("mediaType")
+    config = manifest.get("config", {}).get("digest", "")
+    if media_type not in MANIFESTS or not re.fullmatch(r"sha256:[0-9a-f]{64}", config):
+        raise ValueError("image-ref must name a runnable manifest in the OCI layout.")
+    scan = Path(directory)
+    (scan / "blobs").symlink_to(blobs, target_is_directory=True)
+    (scan / "oci-layout").write_text('{"imageLayoutVersion":"1.0.0"}', encoding="utf-8")
+    index = {"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json",
+             "manifests": [{"mediaType": media_type, "digest": expected, "size": len(data)}]}
+    (scan / "index.json").write_text(json.dumps(index), encoding="utf-8")
+    return config
+
+
+def digest_bytes(data):
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def bound(properties, image_ref, layout_input, layout_config):
+    if layout_input:
+        # Trivy names a local layout by path and identifies it by the config of the only manifest it was given.
+        return properties["imageName"] == layout_input and properties["imageID"] == layout_config
+    expected_digest = image_ref.rsplit("@", 1)[1]
+    return (properties["imageName"] == image_ref
+            and any(ref.rsplit("@", 1)[-1] == expected_digest for ref in properties["repoDigests"]))
+
+
+def classify(report, outcome, image_ref, layout_input="", layout_config=""):
     if outcome != "success":
         return "error"
     try:
         runs = read_runs(report)
         if not runs:
             return "error"
-        expected_digest = image_ref.rsplit("@", 1)[1]
         for run in runs:
-            properties = run["properties"]
-            if (properties["imageName"] != image_ref
-                    or not any(ref.rsplit("@", 1)[-1] == expected_digest
-                               for ref in properties["repoDigests"])):
+            if not bound(run["properties"], image_ref, layout_input, layout_config):
                 return "error"
         results = [run["results"] for run in runs]
         if not all(
@@ -70,6 +103,12 @@ def classify(report, outcome, image_ref):
 
 
 def main():
+    if sys.argv[1:2] == ["layout"]:
+        try:
+            print(prepare_layout(*sys.argv[2:]))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            sys.exit("image-layout must contain the exact image-ref manifest.")
+        return
     if len(sys.argv) == 2:
         try:
             validate_ignore(sys.argv[1])
@@ -77,7 +116,9 @@ def main():
             sys.exit("Image exceptions require one source-relative YAML file with scoped, reviewed, expiring vulnerabilities.")
         return
     report = Path(os.environ["REPORT"])
-    result = classify(report, os.environ["SCAN_OUTCOME"], os.environ["IMAGE_REF"])
+    layout_input = os.environ.get("LAYOUT_INPUT", "")
+    result = classify(report, os.environ["SCAN_OUTCOME"], os.environ["IMAGE_REF"],
+                      layout_input, os.environ.get("LAYOUT_CONFIG", ""))
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         print(f"result={result}", file=output)
         if result == "error":
@@ -85,6 +126,7 @@ def main():
 
         policy = {
             "image_ref": os.environ["IMAGE_REF"],
+            "source": "oci-layout" if layout_input else "registry",
             "scanner": "trivy",
             "scanner_version": "v0.70.0",
             "severity": os.environ["SEVERITY"].split(","),

@@ -8,6 +8,9 @@ inputs:
   image-ref:
     description: Exact registry repository and manifest digest, required in image mode
     default: ''
+  image-layout:
+    description: Optional local OCI image layout directory holding the image-ref manifest; scans it before publication
+    default: ''
   ignore-unfixed:
     description: Whether image mode excludes vulnerabilities without a fix
     default: 'false'
@@ -83,6 +86,7 @@ runs:
       env:
         SCAN_TYPE: ${{ inputs.scan-type }}
         IMAGE_REF: ${{ inputs.image-ref }}
+        IMAGE_LAYOUT: ${{ inputs.image-layout }}
         IGNORE_UNFIXED: ${{ inputs.ignore-unfixed }}
         SEVERITY: ${{ inputs.severity }}
         EXIT_CODE: ${{ inputs.exit-code }}
@@ -108,9 +112,16 @@ runs:
               python3 "$GITHUB_ACTION_PATH/image-evidence.py" "$ignore"
             fi
             report="$(mktemp -d "$RUNNER_TEMP/trivy-image.XXXXXXXX")/trivy-results.sarif"
+            if [[ -n "${IMAGE_LAYOUT:-}" ]]; then
+              layout_input="$(mktemp -d "$RUNNER_TEMP/trivy-layout.XXXXXXXX")"
+              layout_config="$(python3 "$GITHUB_ACTION_PATH/image-evidence.py" layout "$IMAGE_LAYOUT" "$IMAGE_REF" "$layout_input")"
+              echo "layout-input=$layout_input" >> "$GITHUB_OUTPUT"
+              echo "layout-config=$layout_config" >> "$GITHUB_OUTPUT"
+            fi
             ;;
           *) echo '::error::scan-type must be fs or image.'; exit 1 ;;
         esac
+        [[ -z "${IMAGE_LAYOUT:-}" || "$SCAN_TYPE" == image ]] || { echo '::error::image-layout applies to image scans only.'; exit 1; }
         echo "report=$report" >> "$GITHUB_OUTPUT"
         echo "config=$config" >> "$GITHUB_OUTPUT"
         echo "ignore=$ignore" >> "$GITHUB_OUTPUT"
@@ -167,13 +178,14 @@ runs:
         GIT_CONFIG_VALUE_1: ${{ steps.git.outputs.GIT_CONFIG_VALUE_1 || env.GIT_CONFIG_VALUE_1 }}
         GIT_TERMINAL_PROMPT: ${{ inputs.private-module-token != '' && '0' || env.GIT_TERMINAL_PROMPT }}
         PRIVATE_MODULE_TOKEN: ${{ inputs.private-module-token }}
-        TRIVY_IMAGE_SRC: ${{ inputs.scan-type == 'image' && 'remote' || env.TRIVY_IMAGE_SRC }}
+        TRIVY_IMAGE_SRC: ${{ inputs.scan-type == 'image' && inputs.image-layout == '' && 'remote' || env.TRIVY_IMAGE_SRC }}
         TRIVY_IGNORE_UNFIXED: ${{ inputs.scan-type == 'image' && inputs.ignore-unfixed || env.TRIVY_IGNORE_UNFIXED }}
         TRIVY_SEVERITY: ${{ inputs.scan-type == 'image' && inputs.severity || env.TRIVY_SEVERITY }}
       with:
         version: v0.70.0
         scan-type: ${{ inputs.scan-type }}
-        image-ref: ${{ inputs.image-ref }}
+        image-ref: ${{ steps.config.outputs.layout-input == '' && inputs.image-ref || '' }}
+        input: ${{ steps.config.outputs.layout-input }}
         ignore-unfixed: ${{ inputs.scan-type == 'image' && inputs.ignore-unfixed || '' }}
         scan-ref: ${{ inputs.scan-ref }}
         scanners: ${{ inputs.scan-type == 'image' && 'vuln' || inputs.scanners }}
@@ -213,6 +225,8 @@ runs:
         CONFIG_EXPLICIT: ${{ inputs.config-file != '' }}
         IGNORE_EXPLICIT: ${{ inputs.ignore-file != '' }}
         IMAGE_REF: ${{ inputs.image-ref }}
+        LAYOUT_INPUT: ${{ steps.config.outputs.layout-input }}
+        LAYOUT_CONFIG: ${{ steps.config.outputs.layout-config }}
         SEVERITY: ${{ inputs.severity }}
         IGNORE_UNFIXED: ${{ inputs.ignore-unfixed }}
         EXIT_CODE: ${{ inputs.exit-code }}

@@ -119,3 +119,63 @@ class ImageEvidence(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LayoutEvidence(unittest.TestCase):
+    """A local OCI layout scan is bound to the exact image-ref manifest through its config digest."""
+
+    setUp = ImageEvidence.setUp
+    run_evidence = ImageEvidence.run_evidence
+    write_report = ImageEvidence.write_report
+
+    def layout(self):
+        layout = self.directory / "layout"
+        blobs = layout / "blobs" / "sha256"
+        blobs.mkdir(parents=True)
+        config = b'{"architecture":"amd64","os":"linux"}'
+        config_digest = "sha256:" + hashlib.sha256(config).hexdigest()
+        (blobs / config_digest[7:]).write_bytes(config)
+        manifest = json.dumps({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                               "config": {"digest": config_digest, "size": len(config)}, "layers": []}).encode()
+        digest = "sha256:" + hashlib.sha256(manifest).hexdigest()
+        (blobs / digest[7:]).write_bytes(manifest)
+        return layout, "fixture.azurecr.io/example@" + digest, config_digest
+
+    def prepare(self, layout, image_ref):
+        scan = Path(tempfile.mkdtemp(dir=self.directory))
+        return scan, subprocess.run([sys.executable, str(ACTION / "image-evidence.py"), "layout", str(layout),
+                                     image_ref, str(scan)], capture_output=True, text=True)
+
+    def test_layout_scan_exposes_only_the_requested_manifest(self):
+        layout, image_ref, config = self.layout()
+        scan, result = self.prepare(layout, image_ref)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(config, result.stdout.strip())
+        index = json.loads((scan / "index.json").read_text())
+        self.assertEqual([image_ref.rsplit("@", 1)[1]], [item["digest"] for item in index["manifests"]])
+        _, missing = self.prepare(layout, image_ref[:-1] + ("0" if image_ref[-1] != "0" else "1"))
+        self.assertNotEqual(0, missing.returncode)
+
+    def test_layout_evidence_requires_the_prepared_input_and_config(self):
+        layout, image_ref, config = self.layout()
+        scan, _ = self.prepare(layout, image_ref)
+        env = {"IMAGE_REF": image_ref, "LAYOUT_INPUT": str(scan), "LAYOUT_CONFIG": config}
+
+        def report(name, image_id):
+            self.report.write_text(json.dumps({"version": "2.1.0", "runs": [{
+                "results": [], "properties": {"imageName": name, "imageID": image_id, "repoDigests": None},
+            }]}))
+
+        report(str(scan), config)
+        evidence = self.run_evidence(**env)
+        self.assertEqual("passed", evidence["result"])
+        policy = json.loads(evidence["policy"])
+        self.assertEqual(("oci-layout", image_ref), (policy["source"], policy["image_ref"]))
+        report(str(scan), "sha256:" + "c" * 64)
+        self.assertEqual({"result": "error"}, self.run_evidence(**env))
+        report(str(layout), config)
+        self.assertEqual({"result": "error"}, self.run_evidence(**env))
+
+    def test_registry_scans_still_record_their_source(self):
+        self.write_report()
+        self.assertEqual("registry", json.loads(self.run_evidence()["policy"])["source"])
