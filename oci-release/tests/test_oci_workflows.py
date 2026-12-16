@@ -139,7 +139,7 @@ class Promote(Step):
                 self.assertEqual(0, result.returncode, result.stderr)
                 self.assertEqual(SHA, self.outputs()['revision'])
 
-    def rollout(self, health_sequence, fail_app='', wait='true'):
+    def rollout(self, health_sequence, fail_app='', wait='true', mode='Single', traffic=None, **extra):
         # All Azure commands are replaced by a stateful local executable.
         fake = self.dir / 'az'
         fake.write_text("""#!/usr/bin/env python3
@@ -147,44 +147,79 @@ import json, os, sys
 from pathlib import Path
 args = sys.argv[1:]
 state_file = Path(os.environ['FAKE_STATE'])
-state = json.loads(state_file.read_text()) if state_file.exists() else {'updated': [], 'health_calls': 0}
+state = json.loads(state_file.read_text()) if state_file.exists() else {
+    'updated': [], 'copied': [], 'deactivated': [], 'traffic': [], 'health_calls': 0}
+save = lambda: state_file.write_text(json.dumps(state))
 app = args[args.index('-n') + 1]
 query = args[args.index('--query') + 1] if '--query' in args else ''
+revision = args[args.index('--revision') + 1] if '--revision' in args else ''
+latest = app + ('-restored' if app in state['copied'] else '-new' if app in state['updated'] else '-old')
+previous_image = app + '-old-image'
 if args[:2] == ['containerapp', 'update']:
-    state['updated'].append(app)
-    state_file.write_text(json.dumps(state))
+    state['updated'].append(app); save()
+    if os.environ.get('FAIL_AFTER_UPDATE') == app:
+        state['break_show'] = True; save()
     if app == os.environ['FAIL_APP']:
         sys.exit(1)
+elif args[:3] == ['containerapp', 'revision', 'copy']:
+    assert args[args.index('--from-revision') + 1] == app + '-old'
+    state['copied'].append(app); save()
+elif args[:3] == ['containerapp', 'revision', 'deactivate']:
+    state['deactivated'].append(revision); save()
+elif args[:4] == ['containerapp', 'ingress', 'traffic', 'set']:
+    state['traffic'].append(args[args.index('--revision-weight') + 1]); save()
 elif args[:3] == ['containerapp', 'revision', 'show']:
+    restored = revision.endswith('-restored')
     if query == 'properties.healthState':
-        states = json.loads(os.environ['HEALTH_SEQUENCE'])
-        print(states[min(state['health_calls'], len(states) - 1)])
-        state['health_calls'] += 1
-        state_file.write_text(json.dumps(state))
+        if restored:
+            print(os.environ.get('RESTORED_HEALTH', 'Healthy'))
+        else:
+            states = json.loads(os.environ['HEALTH_SEQUENCE'])
+            print(states[min(state['health_calls'], len(states) - 1)])
+            state['health_calls'] += 1; save()
     elif query == 'properties.provisioningState': print('Provisioned')
     elif query == 'properties.runningState': print('Running')
+    elif 'containers[0].image' in query: print(os.environ['IMAGE_REF'] if revision.endswith('-new') else previous_image)
 elif args[:3] == ['containerapp', 'replica', 'count']: print('1')
+elif args[:2] == ['containerapp', 'show'] and '-o' in args and args[args.index('-o') + 1] == 'json':
+    print(json.dumps({'properties': {
+        'configuration': {'activeRevisionsMode': os.environ['MODE'],
+                          'ingress': {'traffic': json.loads(os.environ['TRAFFIC'])}},
+        'latestReadyRevisionName': app + '-old',
+        # The current template may already differ from the ready revision; the promoter must not use it.
+        'template': {'containers': [{'image': 'template-not-ready-image', 'probes': [{'type': 'Readiness'}]}]}}}))
 elif 'registries' in query: print(os.environ['REGISTRY'])
-elif query == 'properties.latestRevisionName': print(app + ('-new' if app in state['updated'] else '-old'))
-elif 'containers[0].image' in query: print(os.environ['IMAGE_REF'] if app in state['updated'] else app + '-old-image')
+elif query == 'properties.latestRevisionName':
+    if state.pop('break_show', False):
+        save(); sys.exit(1)
+    print(latest)
+elif 'containers[0].image' in query:
+    print(os.environ['IMAGE_REF'] if latest.endswith('-new') else previous_image)
 """)
         fake.chmod(0o755)
         self.fake('sleep', '')
-        return self.run_step(self.WF, 'Roll out the digest and wait for health', IMAGE_REF=REF,
-                             REGISTRY=REGISTRY, APPS='app-a\napp-b', RESOURCE_GROUP='fixture', AZ_ENV='test',
-                             WAIT_FOR_REPLICAS=wait, POLICY='legacy', FAKE_STATE=str(self.dir / 'state'), FAIL_APP=fail_app,
-                             HEALTH_SEQUENCE=json.dumps(health_sequence))
+        return self.run_step(self.WF, 'Roll out the digest, qualify it and restore on failure', IMAGE_REF=REF,
+                             REGISTRY=REGISTRY, APPS_INPUT='app-a\napp-b', RESOURCE_GROUP='fixture', AZ_ENV='test',
+                             WAIT_FOR_REPLICAS=wait, TOOLS=str(ROOT / 'oci-release'), MODE=mode,
+                             FAKE_STATE=str(self.dir / 'state'), FAIL_APP=fail_app, RUNNER_TEMP=str(self.dir), HEALTH_TIMEOUT='60', POLL='10',
+                             HEALTH_SEQUENCE=json.dumps(health_sequence),
+                             TRAFFIC=json.dumps(traffic or [{'latestRevision': True, 'weight': 100}]), **extra)
 
-    def test_partial_failure_preserves_previous_state_and_progress(self):
+    def state(self):
+        return json.loads((self.dir / 'state').read_text())
+
+    def test_partial_failure_restores_every_touched_app_and_stays_failed(self):
         result = self.rollout(['Healthy'], fail_app='app-b')
         self.assertNotEqual(0, result.returncode)
         apps = json.loads(self.outputs()['apps'])
         self.assertEqual(['app-a', 'app-b'], [app['app'] for app in apps])
-        self.assertEqual('app-a-old-image', apps[0]['previous_image'])
-        self.assertEqual('app-a-new', apps[0]['revision'])
-        self.assertEqual('app-b-old-image', apps[1]['previous_image'])
-        self.assertEqual('app-b-old', apps[1]['previous_revision'])
-        self.assertEqual('updating', apps[1]['status'])
+        self.assertEqual(('app-a-old-image', 'app-a-old', 'app-a-new'),
+                         (apps[0]['previous_image'], apps[0]['previous_revision'], apps[0]['revision']))
+        self.assertEqual('failed', apps[1]['status'])
+        self.assertEqual(['app-b', 'app-a'], self.state()['copied'])
+        for app in apps:
+            self.assertEqual('restored', app['restoration']['outcome'])
+            self.assertEqual(app['app'] + '-restored', app['restoration']['revision'])
         record = self.run_step(self.WF, 'Write the promotion record', ENVIRONMENT='test', IMAGE_REF=REF,
                                DIGEST=DIGEST, REVISION=SHA, SOURCE=REPO_URL, APPROVALS='[]',
                                APPS=json.dumps(apps), OUTCOME='failure', RUN='https://example.test/run',
@@ -192,6 +227,50 @@ elif 'containers[0].image' in query: print(os.environ['IMAGE_REF'] if app in sta
                                RUNTIME_DIGEST=DIGEST, GITHUB_STEP_SUMMARY=str(self.dir / 'summary'))
         self.assertEqual(0, record.returncode, record.stderr)
         self.assertEqual(apps, json.loads((self.dir / 'promotion-record.json').read_text())['apps'])
+        self.assertIn('restored', (self.dir / 'summary').read_text())
+
+    def test_unhealthy_candidate_is_restored_and_deactivated(self):
+        result = self.rollout(['Unhealthy'])
+        self.assertNotEqual(0, result.returncode)
+        apps = json.loads(self.outputs()['apps'])
+        self.assertEqual(('failed', 'Unhealthy'), (apps[0]['status'], apps[0]['health']))
+        self.assertEqual({'outcome': 'restored', 'scope': 'application', 'revision': 'app-a-restored',
+                          'image': 'app-a-old-image', 'failed_revision': 'app-a-new'}, apps[0]['restoration'])
+        self.assertIsNone(apps[1]['restoration'])
+        self.assertEqual(['app-a-new'], self.state()['deactivated'])
+
+    def test_previous_image_comes_from_the_ready_revision(self):
+        self.assertEqual(0, self.rollout(['Healthy']).returncode)
+        self.assertEqual('app-a-old-image', json.loads(self.outputs()['apps'])[0]['previous_image'])
+
+    def test_unsupported_traffic_is_rejected_before_any_change(self):
+        split = [{'revisionName': 'app-a-old', 'weight': 80}, {'latestRevision': True, 'weight': 20}]
+        for traffic in [split, [{'latestRevision': True, 'weight': 100, 'label': 'blue'}]]:
+            with self.subTest(traffic=traffic):
+                (self.dir / 'state').unlink(missing_ok=True)
+                self.assertNotEqual(0, self.rollout(['Healthy'], mode='Multiple', traffic=traffic).returncode)
+                self.assertFalse((self.dir / 'state').exists() and self.state()['updated'])
+
+    def test_command_failure_after_mutation_enters_restoration(self):
+        result = self.rollout(['Healthy'], FAIL_AFTER_UPDATE='app-a')
+        self.assertNotEqual(0, result.returncode)
+        apps = json.loads(self.outputs()['apps'])
+        self.assertEqual(('failed', 'restored'), (apps[0]['status'], apps[0]['restoration']['outcome']))
+        self.assertEqual(['app-a'], self.state()['copied'])
+
+    def test_incompatible_previous_release_is_not_reported_as_restored(self):
+        result = self.rollout(['Unhealthy'], RESTORED_HEALTH='Unhealthy')
+        self.assertNotEqual(0, result.returncode)
+        apps = json.loads(self.outputs()['apps'])
+        self.assertEqual(('failed', 'application', 'app-a-restored'),
+                         (apps[0]['restoration']['outcome'], apps[0]['restoration']['scope'], apps[0]['restoration']['revision']))
+        self.assertEqual(('Unhealthy', 'Unhealthy'), (apps[0]['health'], apps[0]['restored_health']))
+        self.assertEqual([], self.state()['deactivated'])
+
+    def test_multiple_mode_pins_traffic_until_the_candidate_qualifies(self):
+        result = self.rollout(['Healthy'], mode='Multiple')
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(['app-a-old=100', 'latest=100', 'app-b-old=100', 'latest=100'], self.state()['traffic'])
 
     def test_unknown_health_waits_for_healthy_in_both_modes(self):
         for wait in ['true', 'false']:
@@ -199,13 +278,15 @@ elif 'containers[0].image' in query: print(os.environ['IMAGE_REF'] if app in sta
                 (self.dir / 'state').unlink(missing_ok=True)
                 result = self.rollout(['None', 'Unknown', 'Healthy'], wait=wait)
                 self.assertEqual(0, result.returncode, result.stderr)
-                self.assertGreaterEqual(json.loads((self.dir / 'state').read_text())['health_calls'], 4)
+                self.assertGreaterEqual(self.state()['health_calls'], 4)
+                self.assertEqual([], self.state()['copied'])
 
     def test_unknown_health_does_not_pass_in_scale_to_zero_mode(self):
         result = self.rollout(['None'], wait='false')
         self.assertNotEqual(0, result.returncode)
         apps = json.loads(self.outputs()['apps'])
         self.assertEqual('None', apps[0]['health'])
+        self.assertEqual('restored', apps[0]['restoration']['outcome'])
 
 
 class Publish(Step):
