@@ -368,7 +368,7 @@ jobs:
           set -euo pipefail
           record="$(jq -cn --arg env "$ENVIRONMENT" --arg ref "$IMAGE_REF" --arg digest "$DIGEST" --arg rev "$REVISION" \
             --arg source "$SOURCE" --arg runtime "$RUNTIME_DIGEST" --arg policy "$POLICY" \
-            --arg receipt "$RECEIPT" --arg reason "$ROLLBACK_REASON" --argjson approvals "$APPROVALS" --arg authorization "$AUTHORIZATION" --argjson operation "$OPERATION_PR" --argjson apps "$APPS" --arg outcome "$OUTCOME" \
+            --arg receipt "$RECEIPT" --arg reason "$ROLLBACK_REASON" --argjson approvals "$APPROVALS" --arg authorization "${AUTHORIZATION:-none}" --argjson operation "${OPERATION_PR:-null}" --argjson apps "$APPS" --arg outcome "$OUTCOME" \
             --arg run "$RUN" --arg actor "$ACTOR" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             '{schema:"aardex.oci-promotion/v1", environment:$env, image_ref:$ref, digest:$digest, source_sha:$rev,
               source_repository:$source, runtime_digest:$runtime, promotion_policy:$policy,
@@ -381,7 +381,7 @@ jobs:
             echo "## OCI promotion — \`$ENVIRONMENT\` ($OUTCOME)"
             echo
             echo "- Image: \`$IMAGE_REF\` (source \`$REVISION\`)"
-            echo "- Authorization: **$AUTHORIZATION**$([[ "$AUTHORIZATION" == bypass ]] && echo ' (admin bypass, no independent approval)')"
+            echo "- Authorization: **${AUTHORIZATION:-none}**$([[ "${AUTHORIZATION:-}" == bypass ]] && echo ' (admin bypass, no independent approval)')"
             echo "- Approvals: \`$(jq -c . <<<"$APPROVALS")\`"
             echo
             echo '| App | Status | Previous image | New revision | Health | Replicas |'
