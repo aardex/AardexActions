@@ -61,6 +61,18 @@ on:
         required: false
         type: boolean
         default: false
+      approval-pr:
+        description: >-
+          Merged operation PR whose reviewed .github/production record authorizes this exact promotion or rollback
+          (GitHub Team private repositories, where Environment required reviewers are unavailable)
+        required: false
+        type: string
+        default: ''
+      approval-team:
+        description: Team (org/team) that CODEOWNERS and code-owner review require to approve operation records
+        required: false
+        type: string
+        default: aardex/developers
       wait-for-replicas:
         description: Require at least one running replica of the new revision (disable for scale-to-zero apps)
         required: false
@@ -83,6 +95,7 @@ on:
 permissions:
   contents: read
   actions: read
+  pull-requests: read # approval-pr: read the operation PR, its files and reviews
 
 jobs:
   promote:
@@ -148,14 +161,34 @@ jobs:
           REQUIRED: ${{ inputs.require-approval || inputs.promotion-policy == 'historical-rollback' }}
           ENVIRONMENT: ${{ inputs.environment }}
           RUN_URL: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/approvals
+          APPROVAL_PR: ${{ inputs.approval-pr }}
+          APPROVAL_TEAM: ${{ inputs.approval-team }}
+          IMAGE_REF: ${{ inputs.image-ref }}
+          OPERATION: ${{ inputs.promotion-policy == 'historical-rollback' && 'rollback' || 'promote' }}
+          # The pinned actionlint predates GitHub.com's reusable-workflow job identity fields.
+          TOOLS_SHA: ${{ fromJSON(toJSON(job)).workflow_sha }}
         run: |
           set -euo pipefail
           approvals="$(gh api "$RUN_URL" | jq -c --arg env "$ENVIRONMENT" \
             '[.[] | select(.state == "approved") | select(any(.environments[]; (.name | ascii_downcase) == ($env | ascii_downcase))) | {user: .user.login, comment: .comment}]')"
+          authorization="$([[ "$(jq length <<<"$approvals")" -gt 0 ]] && echo environment-approval || echo none)"
+          if [[ -n "${APPROVAL_PR:-}" ]]; then
+            [[ "$APPROVAL_PR" =~ ^[0-9]+$ && "$TOOLS_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo 'Invalid approval PR or tools revision.' >&2; exit 1; }
+            verifier="$(mktemp "$RUNNER_TEMP/operation-approval.XXXXXXXX.py")"
+            curl --fail --silent --show-error --retry 2 --max-time 30 --output "$verifier" \
+              "https://raw.githubusercontent.com/aardex/AardexActions/$TOOLS_SHA/release-management/operation_approval.py"
+            record="$(python3 "$verifier" --pr "$APPROVAL_PR" --operation "$OPERATION" --team "$APPROVAL_TEAM" \
+              --environment "$ENVIRONMENT" --artifact "$IMAGE_REF")"
+            approvals="$(jq -c --argjson env "$approvals" '$env + [.approvals[] | {user, comment: ("operation PR #\(.pr) " + .record)}]' <<<"$record")"
+            # independent-approval or bypass (break-glass merge without approval); a bypass adds no approver.
+            authorization="$(jq -r '.authorization' <<<"$record")"
+            echo "operation=$(jq -c '{pr, record, merge_sha, authorization, bypass_actor}' <<<"$record")" >> "$GITHUB_OUTPUT"
+          fi
           echo "approvals=$approvals" >> "$GITHUB_OUTPUT"
-          if [[ "$REQUIRED" == 'true' && "$(jq length <<<"$approvals")" -lt 1 ]]; then
+          echo "authorization=$authorization" >> "$GITHUB_OUTPUT"
+          if [[ "$REQUIRED" == 'true' && "$authorization" == none ]]; then
             echo "No recorded human approval for environment '$ENVIRONMENT' in this run." >&2
-            echo 'Configure required reviewers on the GitHub Environment; promotion stops before any change.' >&2
+            echo 'Pass approval-pr (reviewed operation record) or configure Environment reviewers; promotion stops before any change.' >&2
             exit 1
           fi
 
@@ -268,6 +301,8 @@ jobs:
           RECEIPT: ${{ inputs.publication-receipt }}
           ROLLBACK_REASON: ${{ inputs.rollback-reason }}
           APPROVALS: ${{ steps.approval.outputs.approvals || '[]' }}
+          AUTHORIZATION: ${{ steps.approval.outputs.authorization || 'none' }}
+          OPERATION_PR: ${{ steps.approval.outputs.operation || 'null' }}
           APPS: ${{ steps.rollout.outputs.apps || '[]' }}
           OUTCOME: ${{ steps.rollout.outcome }}
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
@@ -276,12 +311,12 @@ jobs:
           set -euo pipefail
           record="$(jq -cn --arg env "$ENVIRONMENT" --arg ref "$IMAGE_REF" --arg digest "$DIGEST" --arg rev "$REVISION" \
             --arg source "$SOURCE" --arg runtime "$RUNTIME_DIGEST" --arg policy "$POLICY" \
-            --arg receipt "$RECEIPT" --arg reason "$ROLLBACK_REASON" --argjson approvals "$APPROVALS" --argjson apps "$APPS" --arg outcome "$OUTCOME" \
+            --arg receipt "$RECEIPT" --arg reason "$ROLLBACK_REASON" --argjson approvals "$APPROVALS" --arg authorization "${AUTHORIZATION:-none}" --argjson operation "${OPERATION_PR:-null}" --argjson apps "$APPS" --arg outcome "$OUTCOME" \
             --arg run "$RUN" --arg actor "$ACTOR" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             '{schema:"aardex.oci-promotion/v1", environment:$env, image_ref:$ref, digest:$digest, source_sha:$rev,
               source_repository:$source, runtime_digest:$runtime, promotion_policy:$policy,
               publication_receipt:($receipt | select(length > 0) // null),
-              rollback_reason:($reason | select(length > 0) // null), outcome:$outcome, approvals:$approvals, triggered_by:$actor, run:$run,
+              rollback_reason:($reason | select(length > 0) // null), outcome:$outcome, authorization:$authorization, operation_pr:$operation, approvals:$approvals, triggered_by:$actor, run:$run,
               recorded_at:$at, apps:$apps}')"
           echo "record=$record" >> "$GITHUB_OUTPUT"
           printf '%s\n' "$record" > promotion-record.json
@@ -289,6 +324,7 @@ jobs:
             echo "## OCI promotion — \`$ENVIRONMENT\` ($OUTCOME)"
             echo
             echo "- Image: \`$IMAGE_REF\` (source \`$REVISION\`)"
+            echo "- Authorization: **${AUTHORIZATION:-none}**$([[ "${AUTHORIZATION:-}" == bypass ]] && echo ' (admin bypass, no independent approval)')"
             echo "- Approvals: \`$(jq -c . <<<"$APPROVALS")\`"
             echo
             echo '| App | Status | Previous revision | Candidate revision | Health | Restoration |'
