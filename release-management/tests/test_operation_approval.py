@@ -34,6 +34,7 @@ def fixture(**changes):
         'files': [{'filename': '.github/production/mma-api.json', 'status': 'modified'}],
         'content': {'sha': 'r1', 'content': base64.b64encode(json.dumps(record).encode()).decode()},
         'reviews': [rv('reviewer')],
+        'decision': 'APPROVED',
     }
     data.update(changes)
 
@@ -54,6 +55,8 @@ def fixture(**changes):
             return data['files']
         if path.endswith('/reviews'):
             return data['reviews']
+        if path == 'decision':
+            return data['decision']
         if '/contents/' in path:
             assert path.endswith(f'?ref={MERGE}'), path
             return data['content']
@@ -63,7 +66,7 @@ def fixture(**changes):
 
 def run(api, operation='promote', artifact=DIGEST, actor='operator', team='aardex/developers'):
     return oa.verify(api, REPO, 7, operation, 'prod', artifact, actor, team, 99, 72,
-                     reviews=lambda repo, number: api('x/reviews'))
+                     reviews=lambda repo, number: (api('decision'), api('x/reviews')))
 
 
 class OperationApproval(unittest.TestCase):
@@ -71,13 +74,18 @@ class OperationApproval(unittest.TestCase):
         result = run(fixture())
         self.assertEqual(result['approvals'][0]['user'], 'reviewer')
         self.assertEqual(('independent-approval', None), (result['authorization'], result['bypass_actor']))
-        self.assertEqual('@aardex/developers', result['approvals'][0]['on_behalf_of'])
+        self.assertEqual('APPROVED', result['approvals'][0]['review_decision'])
+        # GITHUB_TOKEN sees no team on reviews; GitHub's review decision is then the code-owner evidence.
+        self.assertEqual('independent-approval', run(fixture(reviews=[rv('reviewer', teams=())]))['authorization'])
 
     def test_approval_outside_the_authorized_team_under_bypass_is_not_independent(self):
         # A merge through the admin bypass after an approval that GitHub did not record on behalf of the
         # authorized code-owner team (a non-owner, or an owner of another path) is break-glass, not approval.
-        for teams in ((), ('admin',), ('developers-readonly',)):
-            result = run(fixture(reviews=[rv('reviewer', teams=teams)]))
+        for change in ({'decision': 'REVIEW_REQUIRED', 'reviews': [rv('reviewer', teams=())]},
+                       {'decision': 'REVIEW_REQUIRED', 'reviews': [rv('reviewer')]},
+                       {'reviews': [rv('reviewer', teams=('admin',))]},
+                       {'reviews': [rv('reviewer', teams=('developers-readonly',))]}):
+            result = run(fixture(**change))
             self.assertEqual(('bypass', 'merger', []), (result['authorization'], result['bypass_actor'], result['approvals']))
 
     def test_merge_without_qualifying_approval_is_reported_as_bypass(self):
