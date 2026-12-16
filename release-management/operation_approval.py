@@ -69,6 +69,38 @@ def gh(path):
     return [item for page in pages for item in page]
 
 
+REVIEWS = """
+query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewDecision
+      reviews(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { state submittedAt author { login __typename } commit { oid } onBehalfOf(first: 20) { nodes { slug } } }
+      }
+    }
+  }
+}
+"""
+
+
+def gql(repo, number):
+    """GitHub's review decision (required reviews, including code owners, against the branch rules) and the reviews,
+    with the code-owner teams GitHub recorded each one on behalf of when the token may see teams."""
+    owner, name = repo.split('/', 1)
+    nodes, cursor = [], None
+    while True:
+        args = ['gh', 'api', 'graphql', '-f', f'query={REVIEWS}', '-F', f'owner={owner}', '-F', f'name={name}',
+                '-F', f'number={int(number)}'] + (['-f', f'cursor={cursor}'] if cursor else [])
+        page = json.loads(subprocess.run(args, check=True, capture_output=True, text=True).stdout)
+        pull = page['data']['repository']['pullRequest']
+        reviews = pull['reviews']
+        nodes += reviews['nodes']
+        if not reviews['pageInfo']['hasNextPage']:
+            return pull['reviewDecision'], nodes
+        cursor = reviews['pageInfo']['endCursor']
+
+
 CODEOWNERS = ('.github/CODEOWNERS', 'CODEOWNERS', 'docs/CODEOWNERS')
 
 
@@ -97,7 +129,7 @@ def owners(api, repo, ref, path):
     return None
 
 
-def verify(api, repo, number, operation, environment, artifact, actor, team, run_id, max_age_hours=72):
+def verify(api, repo, number, operation, environment, artifact, actor, team, run_id, max_age_hours=72, reviews=gql):
     require(operation in OPERATIONS, f'Unknown operation {operation!r}')
     require(re.fullmatch(r'[A-Za-z0-9-]+/[A-Za-z0-9._-]+', team or ''), 'Name the authorized team as org/team')
     require(actor, 'The operator identity is required')
@@ -129,20 +161,30 @@ def verify(api, repo, number, operation, environment, artifact, actor, team, run
     for key, wanted in (('operation', operation), ('environment', environment), ('artifact', artifact)):
         require(record.get(key) == wanted, f'Approved record {key} {record.get(key)!r} differs from requested {wanted!r}')
     author, head = pr['user']['login'], pr['head']['sha']
+    team_slug = team.split('/', 1)[1]
     latest = {}
-    for review in api(f'repos/{repo}/pulls/{int(number)}/reviews'):
-        if review['state'] not in ('COMMENTED', 'PENDING'):
-            latest[review['user']['login']] = review
+    decision, nodes = reviews(repo, int(number))
+    for review in nodes:
+        if review['state'] not in ('COMMENTED', 'PENDING') and review.get('author'):
+            latest[review['author']['login']] = review
     require(not any(r['state'] == 'APPROVED' for login, r in latest.items() if login == actor),
             'The operator must not approve its own operation record')
-    approvals = [{'user': login, 'approved_at': review['submitted_at'], 'pr': int(number), 'record': path}
+    # Independent authorized approval uses GitHub's own evidence. reviewDecision APPROVED means GitHub found the
+    # required reviews satisfied, including the code-owner review that the rules above require and that CODEOWNERS
+    # assigns only to the authorized team; a non-owner's approval leaves it REVIEW_REQUIRED. The approval itself must
+    # cover the exact final head and come from a human who is neither the author nor the operator. Where the token
+    # can see teams, GitHub's onBehalfOf record must also name the authorized team (GITHUB_TOKEN sees none).
+    visible = any((r.get('onBehalfOf') or {}).get('nodes') for r in latest.values())
+    approvals = [{'user': login, 'approved_at': review['submittedAt'], 'pr': int(number), 'record': path,
+                  'review_decision': decision}
                  for login, review in sorted(latest.items())
-                 if review['state'] == 'APPROVED' and review['user']['type'] == 'User'
-                 and review['commit_id'] == head and login != author]
-    # The default branch requires a code-owner approval of the final head (checked above). A record merged without one
-    # can therefore only have been merged through the intentional admin bypass (break-glass). Report it as such:
-    # the merging actor is recorded and the approvals stay empty, so a bypass is never presented as an approval.
-    # GitHub's rule-suite audit log keeps the bypass event itself.
+                 if decision == 'APPROVED' and review['state'] == 'APPROVED' and review['author']['__typename'] == 'User'
+                 and (review.get('commit') or {}).get('oid') == head and login != author
+                 and (not visible or team_slug in [t['slug'] for t in review['onBehalfOf']['nodes']])]
+    # Without such an approval the protected default branch only allowed the merge through the intentional admin
+    # bypass (break-glass), including when someone outside the team approved. Report it as a bypass with the merging
+    # actor and no approver, so it is never presented as an independent approval. GitHub's rule-suite insights keep
+    # the bypass event itself.
     authorization = 'independent-approval' if approvals else 'bypass'
     return {'operation': operation, 'environment': environment, 'artifact': artifact, 'pr': int(number),
             'merge_sha': merge, 'record': path, 'reason': record.get('reason', ''), 'team': team,

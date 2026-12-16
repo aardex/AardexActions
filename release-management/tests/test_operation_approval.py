@@ -12,6 +12,12 @@ DIGEST = 'acr.example.io/app@sha256:' + 'a' * 64
 HEAD, MERGE = 'b' * 40, 'c' * 40
 
 
+def rv(login, commit=HEAD, state='APPROVED', kind='User', teams=('developers',), at='2026-12-16T10:00:00Z'):
+    """A GraphQL review node, with the code-owner teams GitHub recorded it as approving on behalf of."""
+    return {'state': state, 'submittedAt': at, 'author': {'login': login, '__typename': kind}, 'commit': {'oid': commit},
+            'onBehalfOf': {'nodes': [{'slug': t} for t in teams]}}
+
+
 def fixture(**changes):
     record = {'operation': 'promote', 'environment': 'prod', 'artifact': DIGEST, 'reason': 'release 1.2.0'}
     record.update(changes.pop('record', {}))
@@ -27,8 +33,8 @@ def fixture(**changes):
                'user': {'login': 'author'}, 'head': {'sha': HEAD}, 'merge_commit_sha': MERGE},
         'files': [{'filename': '.github/production/mma-api.json', 'status': 'modified'}],
         'content': {'sha': 'r1', 'content': base64.b64encode(json.dumps(record).encode()).decode()},
-        'reviews': [{'state': 'APPROVED', 'user': {'login': 'reviewer', 'type': 'User'}, 'commit_id': HEAD,
-                     'submitted_at': '2026-12-16T10:00:00Z'}],
+        'reviews': [rv('reviewer')],
+        'decision': 'APPROVED',
     }
     data.update(changes)
 
@@ -49,6 +55,8 @@ def fixture(**changes):
             return data['files']
         if path.endswith('/reviews'):
             return data['reviews']
+        if path == 'decision':
+            return data['decision']
         if '/contents/' in path:
             assert path.endswith(f'?ref={MERGE}'), path
             return data['content']
@@ -57,7 +65,8 @@ def fixture(**changes):
 
 
 def run(api, operation='promote', artifact=DIGEST, actor='operator', team='aardex/developers'):
-    return oa.verify(api, REPO, 7, operation, 'prod', artifact, actor, team, 99, 72)
+    return oa.verify(api, REPO, 7, operation, 'prod', artifact, actor, team, 99, 72,
+                     reviews=lambda repo, number: (api('decision'), api('x/reviews')))
 
 
 class OperationApproval(unittest.TestCase):
@@ -65,10 +74,22 @@ class OperationApproval(unittest.TestCase):
         result = run(fixture())
         self.assertEqual(result['approvals'][0]['user'], 'reviewer')
         self.assertEqual(('independent-approval', None), (result['authorization'], result['bypass_actor']))
+        self.assertEqual('APPROVED', result['approvals'][0]['review_decision'])
+        # GITHUB_TOKEN sees no team on reviews; GitHub's review decision is then the code-owner evidence.
+        self.assertEqual('independent-approval', run(fixture(reviews=[rv('reviewer', teams=())]))['authorization'])
+
+    def test_approval_outside_the_authorized_team_under_bypass_is_not_independent(self):
+        # A merge through the admin bypass after an approval that GitHub did not record on behalf of the
+        # authorized code-owner team (a non-owner, or an owner of another path) is break-glass, not approval.
+        for change in ({'decision': 'REVIEW_REQUIRED', 'reviews': [rv('reviewer', teams=())]},
+                       {'decision': 'REVIEW_REQUIRED', 'reviews': [rv('reviewer')]},
+                       {'reviews': [rv('reviewer', teams=('admin',))]},
+                       {'reviews': [rv('reviewer', teams=('developers-readonly',))]}):
+            result = run(fixture(**change))
+            self.assertEqual(('bypass', 'merger', []), (result['authorization'], result['bypass_actor'], result['approvals']))
 
     def test_merge_without_qualifying_approval_is_reported_as_bypass(self):
-        for reviews in ([], [{'state': 'APPROVED', 'user': {'login': 'reviewer', 'type': 'User'}, 'commit_id': 'd' * 40,
-                              'submitted_at': 'x'}]):
+        for reviews in ([], [rv('reviewer', commit='d' * 40, state='APPROVED', kind='User', at='x')]):
             result = run(fixture(reviews=reviews))
             self.assertEqual(('bypass', 'merger', []), (result['authorization'], result['bypass_actor'], result['approvals']))
         self.assertEqual((result['artifact'], result['merge_sha']), (DIGEST, MERGE))
@@ -83,21 +104,18 @@ class OperationApproval(unittest.TestCase):
         self.refused(fixture(record={'environment': 'beta'}))
 
     def test_refuses_stale_self_or_operator_approval(self):
-        stale = [{'state': 'APPROVED', 'user': {'login': 'reviewer', 'type': 'User'}, 'commit_id': 'd' * 40,
-                  'submitted_at': 'x'}]
+        stale = [rv('reviewer', commit='d' * 40, state='APPROVED', kind='User', at='x')]
         self.assertEqual('bypass', run(fixture(reviews=stale))['authorization'])
         self.refused(fixture(), actor='reviewer')
-        operator_also = fixture()('x/reviews') + [{'state': 'APPROVED', 'user': {'login': 'operator', 'type': 'User'},
-                                                    'commit_id': HEAD, 'submitted_at': 'y'}]
+        operator_also = fixture()('x/reviews') + [rv('operator', commit=HEAD, state='APPROVED', kind='User', at='y')]
         self.refused(fixture(reviews=operator_also))
-        own = [{'state': 'APPROVED', 'user': {'login': 'author', 'type': 'User'}, 'commit_id': HEAD, 'submitted_at': 'x'}]
+        own = [rv('author', commit=HEAD, state='APPROVED', kind='User', at='x')]
         self.assertEqual('bypass', run(fixture(reviews=own))['authorization'])
-        bot = [{'state': 'APPROVED', 'user': {'login': 'bot', 'type': 'Bot'}, 'commit_id': HEAD, 'submitted_at': 'x'}]
+        bot = [rv('bot', commit=HEAD, state='APPROVED', kind='Bot', at='x')]
         self.assertEqual('bypass', run(fixture(reviews=bot))['authorization'])
 
     def test_later_change_request_withdraws_approval(self):
-        reviews = fixture()('x/reviews') + [{'state': 'CHANGES_REQUESTED', 'user': {'login': 'reviewer', 'type': 'User'},
-                                              'commit_id': HEAD, 'submitted_at': 'y'}]
+        reviews = fixture()('x/reviews') + [rv('reviewer', commit=HEAD, state='CHANGES_REQUESTED', kind='User', at='y')]
         self.assertEqual('bypass', run(fixture(reviews=reviews))['authorization'])
 
     def test_refuses_unmerged_or_wide_pr(self):
