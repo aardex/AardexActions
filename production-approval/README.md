@@ -38,6 +38,13 @@ The operation fails before any change unless all of these hold:
   version on the default branch. A later record revokes the approval. Re-run attempts keep their run's creation
   time, so retries of the same operation stay valid. No state store is needed.
 
+**Break-glass.** The admin-bypass group stays available for exceptional operations.
+- A record merged without a qualifying approval, which the rules only allow through the admin bypass, is accepted as
+  `authorization: bypass`. The merging actor is recorded as `bypass_actor` and the approver list stays empty.
+- A normal operation reports `authorization: independent-approval`.
+- The promotion record, the step summary and a workflow warning all show the distinction. GitHub's rule-suite audit
+  log keeps the bypass event.
+
 **Permissions.** A job that calls the reusable workflow or this action must grant `contents: read`,
 `pull-requests: read` and `actions: read`.
 

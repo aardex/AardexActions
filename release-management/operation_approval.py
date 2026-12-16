@@ -24,7 +24,12 @@ Authorized team. GitHub's own enforcement guarantees that a member of the author
 - the default branch's rules must require code-owner review, last-push approval and dismissal of
   stale reviews.
 
-Since the operator approved nothing, that team approval is independent of the operator too. The
+Since the operator approved nothing, that team approval is independent of the operator too.
+
+Break-glass. The admin-bypass group stays available for exceptional operations. If a record is merged
+without a qualifying approval, which the rules only allow through the admin bypass, the result is
+authorization "bypass", with the merging actor recorded and no approvals. A normal operation reports
+authorization "independent-approval" and lists its approvers. The
 default GITHUB_TOKEN cannot read team membership, so the check relies on this enforcement.
 
 Freshness. An approval authorizes runs created within --max-age-hours of the merge, and only while
@@ -134,11 +139,15 @@ def verify(api, repo, number, operation, environment, artifact, actor, team, run
                  for login, review in sorted(latest.items())
                  if review['state'] == 'APPROVED' and review['user']['type'] == 'User'
                  and review['commit_id'] == head and login != author]
-    require(approvals, 'The operation record requires an approval of its exact final head by a human '
-                       'other than its author and the operator')
+    # The default branch requires a code-owner approval of the final head (checked above). A record merged without one
+    # can therefore only have been merged through the intentional admin bypass (break-glass). Report it as such:
+    # the merging actor is recorded and the approvals stay empty, so a bypass is never presented as an approval.
+    # GitHub's rule-suite audit log keeps the bypass event itself.
+    authorization = 'independent-approval' if approvals else 'bypass'
     return {'operation': operation, 'environment': environment, 'artifact': artifact, 'pr': int(number),
             'merge_sha': merge, 'record': path, 'reason': record.get('reason', ''), 'team': team,
-            'merged_at': pr['merged_at'], 'run_created_at': run['created_at'], 'approvals': approvals}
+            'merged_at': pr['merged_at'], 'run_created_at': run['created_at'], 'authorization': authorization,
+            'bypass_actor': None if approvals else pr['merged_by']['login'], 'approvals': approvals}
 
 
 def main(argv=None):
@@ -159,6 +168,9 @@ def main(argv=None):
     except Refused as error:
         print(f'::error::{error}', file=sys.stderr)
         return 1
+    if result['authorization'] == 'bypass':
+        print(f"::warning::Operation PR #{result['pr']} was merged through the admin bypass by {result['bypass_actor']} "
+              'without an independent approval (break-glass).', file=sys.stderr)
     print(json.dumps(result, separators=(',', ':')))
     return 0
 

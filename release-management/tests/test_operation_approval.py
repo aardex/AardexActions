@@ -64,6 +64,13 @@ class OperationApproval(unittest.TestCase):
     def test_accepts_independent_exact_head_approval(self):
         result = run(fixture())
         self.assertEqual(result['approvals'][0]['user'], 'reviewer')
+        self.assertEqual(('independent-approval', None), (result['authorization'], result['bypass_actor']))
+
+    def test_merge_without_qualifying_approval_is_reported_as_bypass(self):
+        for reviews in ([], [{'state': 'APPROVED', 'user': {'login': 'reviewer', 'type': 'User'}, 'commit_id': 'd' * 40,
+                              'submitted_at': 'x'}]):
+            result = run(fixture(reviews=reviews))
+            self.assertEqual(('bypass', 'merger', []), (result['authorization'], result['bypass_actor'], result['approvals']))
         self.assertEqual((result['artifact'], result['merge_sha']), (DIGEST, MERGE))
 
     def refused(self, api, **kwargs):
@@ -78,20 +85,20 @@ class OperationApproval(unittest.TestCase):
     def test_refuses_stale_self_or_operator_approval(self):
         stale = [{'state': 'APPROVED', 'user': {'login': 'reviewer', 'type': 'User'}, 'commit_id': 'd' * 40,
                   'submitted_at': 'x'}]
-        self.refused(fixture(reviews=stale))
+        self.assertEqual('bypass', run(fixture(reviews=stale))['authorization'])
         self.refused(fixture(), actor='reviewer')
         operator_also = fixture()('x/reviews') + [{'state': 'APPROVED', 'user': {'login': 'operator', 'type': 'User'},
                                                     'commit_id': HEAD, 'submitted_at': 'y'}]
         self.refused(fixture(reviews=operator_also))
         own = [{'state': 'APPROVED', 'user': {'login': 'author', 'type': 'User'}, 'commit_id': HEAD, 'submitted_at': 'x'}]
-        self.refused(fixture(reviews=own))
+        self.assertEqual('bypass', run(fixture(reviews=own))['authorization'])
         bot = [{'state': 'APPROVED', 'user': {'login': 'bot', 'type': 'Bot'}, 'commit_id': HEAD, 'submitted_at': 'x'}]
-        self.refused(fixture(reviews=bot))
+        self.assertEqual('bypass', run(fixture(reviews=bot))['authorization'])
 
     def test_later_change_request_withdraws_approval(self):
         reviews = fixture()('x/reviews') + [{'state': 'CHANGES_REQUESTED', 'user': {'login': 'reviewer', 'type': 'User'},
                                               'commit_id': HEAD, 'submitted_at': 'y'}]
-        self.refused(fixture(reviews=reviews))
+        self.assertEqual('bypass', run(fixture(reviews=reviews))['authorization'])
 
     def test_refuses_unmerged_or_wide_pr(self):
         api = fixture()
