@@ -38,18 +38,24 @@ An attested index points to one runnable `linux/amd64` manifest and the native B
   (`oci-release/aca-rollout.sh`). The candidate qualifies before it serves traffic:
   - **Single revision mode:** ACA keeps the previous ready revision serving until the candidate passes its readiness
     and startup probes. Configure these probes on every workload.
-  - **Multiple revision mode:** traffic is pinned to the previous ready revision during qualification. An original
-    `latestRevision` traffic shape is restored afterwards, so Terraform sees no drift.
+  - **Multiple revision mode:** supported only with the Golden Path contract, all traffic on the latest revision. Traffic
+    is pinned to the previous ready revision during qualification and returned to `latest` afterwards, so Terraform
+    sees no drift.
+  - Weighted splits, labels and pinned revisions are rejected before any change. Canary deployment is out of scope.
 
-  If deployment, startup or health qualification fails, every app the run changed is restored automatically.
+  If any command fails after the first change, or deployment, startup or health qualification fails, every app the
+  run changed is restored automatically.
+  - The previous image is read from the previous ready revision itself, not the current app template.
   - Restoration copies the previous ready revision's own template (`az containerapp revision copy`), so the image,
     environment and probes all come back. The failed candidate is then deactivated.
   - The run stays failed even when restoration succeeds.
   - The promotion record keeps each app's previous revision, failed revision and restoration outcome.
   - Restoration is part of the original authorized operation. A separately initiated rollback still needs its own
     approval.
-  - Database changes are never rolled back. Applications must keep the previous release compatible with the forward
-    schema (expand/contract migrations).
+  - Restoration is application-only. Database changes are never rolled back.
+  - Restoration is reported as `restored` only if the restored revision passes the same health qualification. A
+    previous release that refuses a committed forward migration yields `failed`. Applications must keep the previous
+    release compatible with the forward schema (expand/contract migrations).
   It records the previous and new image and revision, runtime digest, receipt and approvers.
   `wait-for-replicas: false` permits scale-to-zero while retaining the health check.
 
