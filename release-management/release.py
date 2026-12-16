@@ -284,6 +284,10 @@ def candidate(api, ref):
     for sha in git('rev-list', '--first-parent', '--reverse', f'{start}..{ref}').splitlines():
         prs = [p for p in api.pages(f'/commits/{sha}/pulls')
                if p.get('merged_at') and p['merge_commit_sha'] == sha and p['base']['ref'] == api.config.trunk]
+        # A content-neutral history record (for example the trunk cutover merge that keeps develop's history) changes
+        # no file, so it can carry nothing unreviewed into a release; skip it. Any content change still needs its PR.
+        if not prs and git('rev-parse', f'{sha}^{{tree}}') == git('rev-parse', f'{sha}^1^{{tree}}'):
+            continue
         require(len(prs) == 1, f'Trunk commit {sha} must correspond to exactly one merged PR into trunk')
         p = prs[0]
         require(p['head']['ref'] != api.config.branch, 'Unrecorded release in source range')

@@ -506,6 +506,29 @@ class Fixture(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'exactly one merged PR'):
             r.candidate(self.api, r.git('rev-parse', 'HEAD'))
 
+    def test_content_neutral_history_record_is_skipped(self):
+        self.change('fix: policy')
+        side = r.git('rev-parse', 'HEAD~1')
+        cmd('git', 'checkout', '-q', '-b', 'old-develop', side)
+        Path('develop-only.txt').write_text('history')
+        cmd('git', 'add', '.')
+        cmd('git', 'commit', '-qm', 'develop history')
+        cmd('git', 'checkout', '-q', '-')
+        # Record develop's history without changing trunk content (ours strategy), as the trunk cutover did.
+        cmd('git', 'merge', '-q', '-s', 'ours', '--no-edit', 'old-develop')
+        neutral = r.git('rev-parse', 'HEAD')
+        result = r.candidate(self.api, neutral)
+        self.assertIn('fix: policy', [c['title'] for c in result['metadata']['changes']])
+        self.assertNotIn(neutral, [c['sha'] for c in result['metadata']['changes']])
+
+    def test_direct_content_change_without_pr_still_fails(self):
+        self.change('fix: policy')
+        Path('source.txt').write_text('unreviewed')
+        cmd('git', 'add', '.')
+        cmd('git', 'commit', '-qm', 'direct push')
+        with self.assertRaisesRegex(ValueError, 'exactly one merged PR'):
+            r.candidate(self.api, r.git('rev-parse', 'HEAD'))
+
     def test_github_only_source_tag_release_mapping(self):
         self.change('fix: correct policy')
         r.propose(self.api, r.git('rev-parse', 'HEAD'))
