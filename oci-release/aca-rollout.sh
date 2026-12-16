@@ -33,8 +33,8 @@ rev() { az containerapp revision show -n "$1" -g "$RESOURCE_GROUP" --revision "$
 
 # Wait until revision $2 of app $1 is provisioned, healthy and (optionally) running a replica.
 qualify() {
-  local app=$1 revision=$2 index=$3 deadline=$((SECONDS + HEALTH_TIMEOUT)) provisioning health running replicas
-  while (( SECONDS < deadline )); do
+  local app=$1 revision=$2 index=$3 attempt provisioning health running replicas
+  for ((attempt = 0; attempt < HEALTH_TIMEOUT / POLL; attempt++)); do
     provisioning="$(rev "$app" "$revision" properties.provisioningState)"
     health="$(rev "$app" "$revision" properties.healthState)"
     running="$(rev "$app" "$revision" properties.runningState)"
