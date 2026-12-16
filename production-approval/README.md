@@ -38,6 +38,13 @@ The operation fails before any change unless all of these hold:
   version on the default branch. A later record revokes the approval. Re-run attempts keep their run's creation
   time, so retries of the same operation stay valid. No state store is needed.
 
+**Evidence.** An approval counts as independent only if GitHub's own `reviewDecision` for the merged operation PR is
+`APPROVED` and an approving human review covers the exact final head; the reviewer can be neither the author nor the
+operator. The rules require a code-owner review and CODEOWNERS assigns the record only to the authorized team, so a
+non-owner's approval leaves the decision `REVIEW_REQUIRED`. A token that can see teams must also find the team in
+the review's `onBehalfOf`; `GITHUB_TOKEN` sees no teams. Qualified with `GITHUB_TOKEN` (owner-approved PR:
+`APPROVED`; bypass-merged PRs: `REVIEW_REQUIRED`).
+
 **Break-glass.** The admin-bypass group stays available for exceptional operations.
 - A record merged without a qualifying approval, which the rules only allow through the admin bypass, is accepted as
   `authorization: bypass`. The merging actor is recorded as `bypass_actor` and the approver list stays empty.
