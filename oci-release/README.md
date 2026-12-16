@@ -34,7 +34,22 @@ An attested index points to one runnable `linux/amd64` manifest and the native B
   `contents: read` and `actions: read`. Keep the publisher and promoter pins aligned. An authorized rerun of an
   expired stage can reuse the same root and produce a fresh receipt.
 - Configure required reviewers and use `require-approval: true` wherever approval is required.
-  The promoter checks ACA registry access before an update and waits for a provisioned, healthy revision.
+  The promoter checks ACA registry access before an update and waits for a provisioned, healthy revision
+  (`oci-release/aca-rollout.sh`). The candidate qualifies before it serves traffic:
+  - **Single revision mode:** ACA keeps the previous ready revision serving until the candidate passes its readiness
+    and startup probes. Configure these probes on every workload.
+  - **Multiple revision mode:** traffic is pinned to the previous ready revision during qualification. An original
+    `latestRevision` traffic shape is restored afterwards, so Terraform sees no drift.
+
+  If deployment, startup or health qualification fails, every app the run changed is restored automatically.
+  - Restoration copies the previous ready revision's own template (`az containerapp revision copy`), so the image,
+    environment and probes all come back. The failed candidate is then deactivated.
+  - The run stays failed even when restoration succeeds.
+  - The promotion record keeps each app's previous revision, failed revision and restoration outcome.
+  - Restoration is part of the original authorized operation. A separately initiated rollback still needs its own
+    approval.
+  - Database changes are never rolled back. Applications must keep the previous release compatible with the forward
+    schema (expand/contract migrations).
   It records the previous and new image and revision, runtime digest, receipt and approvers.
   `wait-for-replicas: false` permits scale-to-zero while retaining the health check.
 
