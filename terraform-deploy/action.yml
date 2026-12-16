@@ -64,6 +64,10 @@ inputs:
     required: false
     default: 'tfplan-events'
     description: "Private claim and result container"
+  azure-sdk-workload-identity:
+    description: "OIDC only: also expose the identity to Azure SDK DefaultAzureCredential consumers (for example the PostgreSQL provider) during plan, through a refreshed workload-identity token file"
+    required: false
+    default: "false"
   plan-environment:
     required: false
     description: "Target environment name bound to the plan"
@@ -252,6 +256,8 @@ runs:
         PLAN_ARGS: ${{ inputs.plan-args }}
         TERRAFORM_DIAGNOSTICS_MODE: ${{ inputs.execution-mode == 'reviewed-destroy-plan' && 'counts-only' || inputs.plan-summary-mode }}
         EXECUTION_MODE: ${{ inputs.execution-mode }}
+        AUTH_MODE: ${{ inputs.auth-mode }}
+        AZURE_SDK_WORKLOAD_IDENTITY: ${{ inputs.azure-sdk-workload-identity }}
       run: |
         rm -f tfplan.tfplan result.txt
 
@@ -272,7 +278,8 @@ runs:
         fi
         CMD+=(-json -out=tfplan.tfplan)
 
-        bash "${{ github.action_path }}/run-terraform.sh" plan "${CMD[@]}"
+        bash "${{ github.action_path }}/../azure-oidc-login/with-azure-sdk-workload-identity.sh" \
+          bash "${{ github.action_path }}/run-terraform.sh" plan "${CMD[@]}"
 
     - name: Capture saved plan context
       id: plan_context
