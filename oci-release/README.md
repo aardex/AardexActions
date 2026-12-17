@@ -6,6 +6,25 @@ Complete any product-specific checks against that staged artifact, then use
 environment. The root is the release, deployment and rollback identity. A single manifest is its own runtime.
 An attested index points to one runnable `linux/amd64` manifest and the native BuildKit evidence.
 
+## Azure authentication (INFRA-407)
+
+Both workflows sign in either with the legacy automation credential (the default) or with GitHub OIDC through the
+shared [`azure-oidc-login`](../azure-oidc-login/README.md) action. The mode is chosen by variables of the GitHub
+Environment the job runs in, so each consumer and environment migrates on its own and can return to legacy by
+changing one variable.
+
+| Workflow | Environment | Variables for OIDC | Identity |
+| --- | --- | --- | --- |
+| `oci-publish` | `credential-environment` (required for OIDC) | `OCI_PUBLISH_AUTH_MODE=oidc`, `OCI_PUBLISH_CLIENT_ID` | Shared publication identity: `AcrPush` and `Reader` on the shared registry only, federated to the exact `repo:<owner>/<repo>:environment:<name>` subjects of authorized publishers |
+| `oci-promote-containerapp` | `environment` (NonProd only) | `OCI_PROMOTE_AUTH_MODE=oidc`, `OCI_PROMOTE_CLIENT_ID`, `AZ_SUBSCRIPTION_ID` | The environment's existing NonProd delivery identity: write on its own workload resource group and read on the shared registry |
+
+- The hosted build job never receives an OIDC token. Only the registry jobs and the promoter request `id-token: write`;
+  callers that move to this revision must grant `id-token: write` (and keep `contents: read`, `actions: read`).
+- OIDC promotion is refused for Production (`prod`, `production`, `prd*` environments or `AZ_ENV`). Production keeps
+  its separate scope and approval until its own approved identity exists.
+- `OP_CONNECT_TOKEN` is needed only in legacy mode. Build, private publication, scan, digest, immutable lock, receipt,
+  promotion and restoration contracts are identical in both modes.
+
 ## New consumers
 
 - Set `publication-policy: strict` on a protected default-branch push or manual run. A standard GitHub-hosted

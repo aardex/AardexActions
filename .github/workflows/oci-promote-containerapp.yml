@@ -10,7 +10,10 @@ on:
   workflow_call:
     inputs:
       environment:
-        description: GitHub Environment (alpha, beta, prod); its variables supply AZ_RG/AZ_ENV and the credential
+        description: >-
+          GitHub Environment (alpha, beta, prod); its variables supply AZ_RG/AZ_ENV/AZ_SUBSCRIPTION_ID and the credential:
+          OCI_PROMOTE_AUTH_MODE (legacy, the default, or oidc, never for Production) with OCI_PROMOTE_CLIENT_ID for a
+          federated NonProd delivery identity, or OP_ADMIN_VAULT_NAME/AZ_APPR for the legacy automation credential
         required: true
         type: string
       image-ref:
@@ -85,8 +88,8 @@ on:
         default: '{"group":"aardex"}'
     secrets:
       OP_CONNECT_TOKEN:
-        description: 1Password service account token resolving the existing Azure automation credential
-        required: true
+        description: 1Password service account token resolving the legacy Azure automation credential (legacy mode only)
+        required: false
     outputs:
       record:
         description: JSON promotion record (environment, digest, approvals, previous and new revisions)
@@ -96,6 +99,10 @@ permissions:
   contents: read
   actions: read
   pull-requests: read # approval-pr: read the operation PR, its files and reviews
+  id-token: write # OCI_PROMOTE_AUTH_MODE=oidc only
+
+env:
+  AARDEX_TENANT_ID: 4bd06aff-8447-42c4-a40a-9d44a482a13d
 
 jobs:
   promote:
@@ -211,7 +218,39 @@ jobs:
           fi
           printf 'path=%s\nsha=%s\n' "$directory" "$TOOLS_SHA" >> "$GITHUB_OUTPUT"
 
+      - name: Select Azure authentication
+        id: auth
+        env:
+          MODE: ${{ vars.OCI_PROMOTE_AUTH_MODE || 'legacy' }}
+          CLIENT_ID: ${{ vars.OCI_PROMOTE_CLIENT_ID }}
+          SUBSCRIPTION: ${{ vars.AZ_SUBSCRIPTION_ID }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          AZ_ENV: ${{ vars.AZ_ENV }}
+        run: |
+          set -euo pipefail
+          case "$MODE" in
+            legacy) echo 'mode=legacy' >> "$GITHUB_OUTPUT" ;;
+            oidc)
+              # Production promotion keeps its own separate scope: no NonProd delivery identity may reach it.
+              if [[ "${ENVIRONMENT,,}" =~ ^(prod|production|prd)([-_].*)?$ || "${AZ_ENV,,}" =~ ^(prod|prd) ]]; then
+                echo 'OIDC promotion is NonProd only; Production keeps its separate approved scope.' >&2; exit 1
+              fi
+              [[ "$CLIENT_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ && "$SUBSCRIPTION" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] ||
+                { echo 'OIDC promotion requires OCI_PROMOTE_CLIENT_ID and AZ_SUBSCRIPTION_ID.' >&2; exit 1; }
+              printf 'mode=oidc\nclient-id=%s\n' "$CLIENT_ID" >> "$GITHUB_OUTPUT" ;;
+            *) echo 'OCI_PROMOTE_AUTH_MODE must be legacy or oidc.' >&2; exit 1 ;;
+          esac
+
+      - name: Sign in to Azure with GitHub OIDC
+        if: steps.auth.outputs.mode == 'oidc'
+        uses: aardex/AardexActions/azure-oidc-login@975198312edf8471d9b00fc3892faf9a7bd382df # reviewed shared OIDC login
+        with:
+          client-id: ${{ steps.auth.outputs.client-id }}
+          tenant-id: ${{ env.AARDEX_TENANT_ID }}
+          subscription-id: ${{ vars.AZ_SUBSCRIPTION_ID }}
+
       - name: Load Azure automation credential
+        if: steps.auth.outputs.mode == 'legacy'
         uses: 1password/load-secrets-action@581a835fb51b8e7ec56b71cf2ffddd7e68bb25e0 # v2
         with:
           export-env: true
@@ -224,13 +263,16 @@ jobs:
           REGISTRY: ${{ steps.ref.outputs.registry }}
           SUBSCRIPTION: ${{ vars.AZ_SUBSCRIPTION_ID }}
           POLICY: ${{ inputs.promotion-policy }}
+          AUTH_MODE: ${{ steps.auth.outputs.mode }}
         run: |
           set -euo pipefail
-          client_id="$(jq -r .clientId <<<"$AZ_CRED")"
-          tenant_id="$(jq -r .tenantId <<<"$AZ_CRED")"
-          client_secret="$(jq -r .clientSecret <<<"$AZ_CRED")"
-          echo "::add-mask::$client_secret"
-          az login --service-principal --username "$client_id" --password "$client_secret" --tenant "$tenant_id" --output none --only-show-errors
+          if [[ "$AUTH_MODE" == legacy ]]; then
+            client_id="$(jq -r .clientId <<<"$AZ_CRED")"
+            tenant_id="$(jq -r .tenantId <<<"$AZ_CRED")"
+            client_secret="$(jq -r .clientSecret <<<"$AZ_CRED")"
+            echo "::add-mask::$client_secret"
+            az login --service-principal --username "$client_id" --password "$client_secret" --tenant "$tenant_id" --output none --only-show-errors
+          fi
           [[ -z "$SUBSCRIPTION" ]] || az account set --subscription "$SUBSCRIPTION"
           if [[ "$POLICY" != strict ]]; then
             az acr login --name "${REGISTRY%%.*}" --only-show-errors
