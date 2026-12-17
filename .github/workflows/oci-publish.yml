@@ -80,14 +80,17 @@ on:
         type: string
         default: '{"group":"aardex"}'
       credential-environment:
-        description: Optional GitHub Environment whose variables hold OP_ADMIN_VAULT_NAME/AZ_APPR (no deployment)
+        description: >-
+          Optional GitHub Environment (no deployment) whose variables select the registry credential:
+          OCI_PUBLISH_AUTH_MODE (legacy, the default, or oidc) with OCI_PUBLISH_CLIENT_ID for the federated shared
+          publication identity, or OP_ADMIN_VAULT_NAME/AZ_APPR for the legacy automation credential
         required: false
         type: string
         default: ''
     secrets:
       OP_CONNECT_TOKEN:
-        description: 1Password service account token resolving the existing Azure automation credential
-        required: true
+        description: 1Password service account token resolving the legacy Azure automation credential (legacy mode only)
+        required: false
       NUGET_PAT:
         description: Read-only package token. Strict publication mounts it when supplied.
         required: false
@@ -117,8 +120,16 @@ on:
 permissions:
   contents: read
 
+env:
+  # GitHub OIDC (OCI_PUBLISH_AUTH_MODE=oidc): Aardex tenant and the management subscription holding the shared registry.
+  AARDEX_TENANT_ID: 4bd06aff-8447-42c4-a40a-9d44a482a13d
+  OCI_REGISTRY_SUBSCRIPTION_ID: c8c0d6a2-0d5d-4b5d-967d-c038188f11fc
+
 jobs:
   resolve:
+    permissions:
+      contents: read
+      id-token: write # OCI_PUBLISH_AUTH_MODE=oidc only
     runs-on: ${{ fromJSON(inputs.publication-policy == 'legacy' && inputs.runs-on || '{"group":"aardex"}') }}
     environment: ${{ inputs.credential-environment }}
     timeout-minutes: 15
@@ -245,7 +256,34 @@ jobs:
           python3 "$directory/registry.py" install-tools
           printf 'path=%s\nsha=%s\n' "$directory" "$TOOLS_SHA" >> "$GITHUB_OUTPUT"
 
+      - name: Select Azure authentication
+        id: auth
+        env:
+          MODE: ${{ vars.OCI_PUBLISH_AUTH_MODE || 'legacy' }}
+          CLIENT_ID: ${{ vars.OCI_PUBLISH_CLIENT_ID }}
+          CREDENTIAL_ENVIRONMENT: ${{ inputs.credential-environment }}
+        run: |
+          set -euo pipefail
+          case "$MODE" in
+            legacy) echo 'mode=legacy' >> "$GITHUB_OUTPUT" ;;
+            oidc)
+              # The publication identity trusts exact repository/environment subjects only.
+              [[ -n "$CREDENTIAL_ENVIRONMENT" ]] || { echo 'OIDC publication requires credential-environment.' >&2; exit 1; }
+              [[ "$CLIENT_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || { echo 'OCI_PUBLISH_CLIENT_ID must be a client ID.' >&2; exit 1; }
+              printf 'mode=oidc\nclient-id=%s\n' "$CLIENT_ID" >> "$GITHUB_OUTPUT" ;;
+            *) echo 'OCI_PUBLISH_AUTH_MODE must be legacy or oidc.' >&2; exit 1 ;;
+          esac
+
+      - name: Sign in to Azure with GitHub OIDC
+        if: steps.auth.outputs.mode == 'oidc'
+        uses: aardex/AardexActions/azure-oidc-login@975198312edf8471d9b00fc3892faf9a7bd382df # reviewed shared OIDC login
+        with:
+          client-id: ${{ steps.auth.outputs.client-id }}
+          tenant-id: ${{ env.AARDEX_TENANT_ID }}
+          subscription-id: ${{ env.OCI_REGISTRY_SUBSCRIPTION_ID }}
+
       - name: Load Azure automation credential
+        if: steps.auth.outputs.mode == 'legacy'
         uses: 1password/load-secrets-action@581a835fb51b8e7ec56b71cf2ffddd7e68bb25e0 # v2
         with:
           export-env: true
@@ -257,13 +295,16 @@ jobs:
         env:
           REGISTRY: ${{ inputs.registry }}
           TOOLS: ${{ steps.tools.outputs.path }}
+          AUTH_MODE: ${{ steps.auth.outputs.mode }}
         run: |
           set -euo pipefail
-          client_id="$(jq -r .clientId <<<"$AZ_CRED")"
-          tenant_id="$(jq -r .tenantId <<<"$AZ_CRED")"
-          client_secret="$(jq -r .clientSecret <<<"$AZ_CRED")"
-          echo "::add-mask::$client_secret"
-          az login --service-principal --username "$client_id" --password "$client_secret" --tenant "$tenant_id" --allow-no-subscriptions --output none --only-show-errors
+          if [[ "$AUTH_MODE" == legacy ]]; then
+            client_id="$(jq -r .clientId <<<"$AZ_CRED")"
+            tenant_id="$(jq -r .tenantId <<<"$AZ_CRED")"
+            client_secret="$(jq -r .clientSecret <<<"$AZ_CRED")"
+            echo "::add-mask::$client_secret"
+            az login --service-principal --username "$client_id" --password "$client_secret" --tenant "$tenant_id" --allow-no-subscriptions --output none --only-show-errors
+          fi
           # No Docker daemon: exchange the Azure session for a registry token and store it for Crane, ORAS and Trivy.
           token="$(az acr login --name "${REGISTRY%%.*}" --expose-token --query accessToken --output tsv --only-show-errors)"
           echo "::add-mask::$token"
@@ -291,6 +332,8 @@ jobs:
           az logout || true
 
   build:
+    permissions:
+      contents: read
     needs: resolve
     if: needs.resolve.outputs.digest == ''
     # Standard hosted runner: BuildKit needs a Docker daemon, which the private ACI runners cannot provide.
@@ -425,6 +468,9 @@ jobs:
           if-no-files-found: error
 
   publish:
+    permissions:
+      contents: read
+      id-token: write # OCI_PUBLISH_AUTH_MODE=oidc only
     needs: [resolve, build]
     if: always() && needs.resolve.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped')
     runs-on: ${{ fromJSON(inputs.publication-policy == 'legacy' && inputs.runs-on || '{"group":"aardex"}') }}
@@ -456,7 +502,34 @@ jobs:
           python3 "$directory/registry.py" install-tools
           printf 'path=%s\nsha=%s\n' "$directory" "$TOOLS_SHA" >> "$GITHUB_OUTPUT"
 
+      - name: Select Azure authentication
+        id: auth
+        env:
+          MODE: ${{ vars.OCI_PUBLISH_AUTH_MODE || 'legacy' }}
+          CLIENT_ID: ${{ vars.OCI_PUBLISH_CLIENT_ID }}
+          CREDENTIAL_ENVIRONMENT: ${{ inputs.credential-environment }}
+        run: |
+          set -euo pipefail
+          case "$MODE" in
+            legacy) echo 'mode=legacy' >> "$GITHUB_OUTPUT" ;;
+            oidc)
+              # The publication identity trusts exact repository/environment subjects only.
+              [[ -n "$CREDENTIAL_ENVIRONMENT" ]] || { echo 'OIDC publication requires credential-environment.' >&2; exit 1; }
+              [[ "$CLIENT_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || { echo 'OCI_PUBLISH_CLIENT_ID must be a client ID.' >&2; exit 1; }
+              printf 'mode=oidc\nclient-id=%s\n' "$CLIENT_ID" >> "$GITHUB_OUTPUT" ;;
+            *) echo 'OCI_PUBLISH_AUTH_MODE must be legacy or oidc.' >&2; exit 1 ;;
+          esac
+
+      - name: Sign in to Azure with GitHub OIDC
+        if: steps.auth.outputs.mode == 'oidc'
+        uses: aardex/AardexActions/azure-oidc-login@975198312edf8471d9b00fc3892faf9a7bd382df # reviewed shared OIDC login
+        with:
+          client-id: ${{ steps.auth.outputs.client-id }}
+          tenant-id: ${{ env.AARDEX_TENANT_ID }}
+          subscription-id: ${{ env.OCI_REGISTRY_SUBSCRIPTION_ID }}
+
       - name: Load Azure automation credential
+        if: steps.auth.outputs.mode == 'legacy'
         uses: 1password/load-secrets-action@581a835fb51b8e7ec56b71cf2ffddd7e68bb25e0 # v2
         with:
           export-env: true
@@ -468,13 +541,16 @@ jobs:
         env:
           REGISTRY: ${{ inputs.registry }}
           TOOLS: ${{ steps.tools.outputs.path }}
+          AUTH_MODE: ${{ steps.auth.outputs.mode }}
         run: |
           set -euo pipefail
-          client_id="$(jq -r .clientId <<<"$AZ_CRED")"
-          tenant_id="$(jq -r .tenantId <<<"$AZ_CRED")"
-          client_secret="$(jq -r .clientSecret <<<"$AZ_CRED")"
-          echo "::add-mask::$client_secret"
-          az login --service-principal --username "$client_id" --password "$client_secret" --tenant "$tenant_id" --allow-no-subscriptions --output none --only-show-errors
+          if [[ "$AUTH_MODE" == legacy ]]; then
+            client_id="$(jq -r .clientId <<<"$AZ_CRED")"
+            tenant_id="$(jq -r .tenantId <<<"$AZ_CRED")"
+            client_secret="$(jq -r .clientSecret <<<"$AZ_CRED")"
+            echo "::add-mask::$client_secret"
+            az login --service-principal --username "$client_id" --password "$client_secret" --tenant "$tenant_id" --allow-no-subscriptions --output none --only-show-errors
+          fi
           # No Docker daemon: exchange the Azure session for a registry token and store it for Crane, ORAS and Trivy.
           token="$(az acr login --name "${REGISTRY%%.*}" --expose-token --query accessToken --output tsv --only-show-errors)"
           echo "::add-mask::$token"
