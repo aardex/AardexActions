@@ -1,0 +1,10 @@
+version: 2
+updates:
+  # INFRA-419: weekly, reviewable updates of the SHA-pinned actions (Dependabot keeps the version comment).
+  - package-ecosystem: "github-actions"
+    directories: ["/", "/*"]
+    schedule:
+      interval: "weekly"
+    groups:
+      github-actions:
+        patterns: ["*"]
