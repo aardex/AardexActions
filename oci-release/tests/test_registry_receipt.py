@@ -160,8 +160,12 @@ class OCIInspection(unittest.TestCase):
 
 
 class GitHubFixture:
-    def __init__(self, data):
+    def __init__(self, data, history=()):
         self.data = data
+        self.history = set(history)
+
+    def is_ancestor(self, older, newer):
+        return (older, newer) in self.history
 
     def get(self, path):
         return self.data[path]
@@ -257,6 +261,24 @@ class PublicationReceipt(unittest.TestCase):
         data["artifacts/11"].update(name="unrelated-artifact")
         with self.assertRaisesRegex(ValueError, "does not belong"):
             receipt.verify(GitHubFixture(data), env)
+
+    def test_earlier_publisher_pin_in_the_promoter_history_stays_promotable(self):
+        env, image, data = self.fixture()
+        newer = "c" * 40
+        env["PUBLISHER_SHA"] = newer
+        with self.assertRaisesRegex(ValueError, "approved immutable"):
+            receipt.verify(GitHubFixture(data), env)
+        self.assertEqual(image, receipt.verify(GitHubFixture(data, {(WORKFLOW_SHA, newer)}), env))
+        mutable = copy.deepcopy(data)
+        mutable["runs/8/attempts/1"]["referenced_workflows"] = [
+            {"path": f"{receipt.PUBLISHER}@refs/heads/main", "sha": WORKFLOW_SHA}]
+        with self.assertRaisesRegex(ValueError, "approved immutable"):
+            receipt.verify(GitHubFixture(mutable, {(WORKFLOW_SHA, newer)}), env)
+        twice = copy.deepcopy(data)
+        twice["runs/8/attempts/1"]["referenced_workflows"].append(
+            {"path": f"{receipt.PUBLISHER}@{newer}", "sha": newer})
+        with self.assertRaisesRegex(ValueError, "approved immutable"):
+            receipt.verify(GitHubFixture(twice, {(WORKFLOW_SHA, newer)}), env)
 
     def test_same_run_derives_the_workflow_path_from_github(self):
         env, _, data = self.fixture()
