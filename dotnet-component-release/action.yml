@@ -19,13 +19,13 @@ runs:
   steps:
 
     - name: Checkout repository
-      uses: actions/checkout@v6
+      uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       with:
         token: ${{ inputs.github-token }}
 
 
     - name: Set up Python 3.x
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
       with:
         python-version: '3.x'
 
@@ -43,13 +43,13 @@ runs:
 
 
     - name: Commit Changes
-      uses: aardex/AardexActions/github-commit-push@main
+      uses: aardex/AardexActions/github-commit-push@3e9d32616871b84085a1c6daf011b7ece7327f96 # main
       with:
         message: Release ${{ steps.determine_version.outputs.version }}
         github-token: ${{ inputs.github-token }}
 
     - name: Create Release
-      uses: aardex/AardexActions/github-create-tag-release@main
+      uses: aardex/AardexActions/github-create-tag-release@3e9d32616871b84085a1c6daf011b7ece7327f96 # main
       with:
         version: ${{ steps.determine_version.outputs.version }}
         github-token: ${{ inputs.github-token }}

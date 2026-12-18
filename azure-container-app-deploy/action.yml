@@ -74,7 +74,7 @@ runs:
   steps:
     - name: Build and push Docker image
       id: publish
-      uses: aardex/AardexActions/azure-publish-dotnet-docker@main
+      uses: aardex/AardexActions/azure-publish-dotnet-docker@3e9d32616871b84085a1c6daf011b7ece7327f96 # main
       with:
         environment: ${{ inputs.environment }}
         image-name: ${{ inputs.image-name }}
@@ -110,7 +110,7 @@ runs:
 
     - name: Scan Docker image for vulnerabilities
       if: ${{ inputs.skip-check != 'true' }}
-      uses: aquasecurity/trivy-action@0.35.0
+      uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
       with:
         image-ref: ${{ steps.image.outputs.reference }}
         format: 'table'
