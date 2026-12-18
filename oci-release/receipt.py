@@ -12,7 +12,8 @@ import zipfile
 from registry import COMMIT, DIGEST, manifest_data, require, sha256
 
 SCHEMA = "aardex.oci-publication/v1"
-PUBLISHER = "aardex/AardexActions/.github/workflows/oci-publish.yml"
+PUBLISHER_REPOSITORY = "aardex/AardexActions"
+PUBLISHER = PUBLISHER_REPOSITORY + "/.github/workflows/oci-publish.yml"
 LOCATOR = r"([1-9][0-9]{0,19})/([1-9][0-9]{0,9})/([1-9][0-9]{0,19})"
 WORKFLOW = r"\.github/workflows/[a-zA-Z0-9_.-]+\.ya?ml"
 
@@ -81,6 +82,12 @@ class GitHub:
     def json(self, path):
         return json.loads(self.get(path))
 
+    def is_ancestor(self, older, newer):
+        # True when the older publisher commit is in the history of the promoter's own reviewed commit.
+        command = ["gh", "api", f"repos/{PUBLISHER_REPOSITORY}/compare/{older}...{newer}", "--jq", ".status"]
+        status = subprocess.run(command, capture_output=True, check=True, timeout=30, text=True).stdout.strip()
+        return status in {"ahead", "identical"}
+
 
 def check_artifact(meta, artifact_id, name, run_id, repository_id, head_sha):
     run = meta.get("workflow_run") or {}
@@ -117,10 +124,14 @@ def verify(api, env):
     else:
         require(run.get("status") == "completed" and run.get("conclusion") == "success",
                 "The separate publication run or attempt did not succeed.")
-    expected_ref = PUBLISHER + "@" + env["PUBLISHER_SHA"]
-    require(any(item.get("sha") == env["PUBLISHER_SHA"] and item.get("path") == expected_ref
-                for item in (run.get("referenced_workflows") or [])),
+    # Build once: a digest published by an earlier immutable publisher pin stays promotable after the promoter's pin
+    # moves forward, provided that publisher commit is in the promoter's own reviewed AardexActions history.
+    publishers = [item.get("sha") for item in (run.get("referenced_workflows") or [])
+                  if re.fullmatch(COMMIT, item.get("sha") or "") and item.get("path") == PUBLISHER + "@" + item["sha"]]
+    require(len(publishers) == 1 and (publishers[0] == env["PUBLISHER_SHA"]
+                                      or api.is_ancestor(publishers[0], env["PUBLISHER_SHA"])),
             "Receipt run did not use the approved immutable EN-45 publisher.")
+    publisher_sha = publishers[0]
 
     image_ref = env["IMAGE_REF"]
     image_repository = image_ref.split("/", 1)[1].split("@", 1)[0]
@@ -144,7 +155,7 @@ def verify(api, env):
             and re.fullmatch(DIGEST, image.get("runtime_digest", "")),
             "Publication receipt does not match the requested root and source.")
     require(receipt.get("producer") == {
-        "repository": repository, "workflow": workflow, "workflow_sha": env["PUBLISHER_SHA"],
+        "repository": repository, "workflow": workflow, "workflow_sha": publisher_sha,
         "run_id": run_id, "attempt": attempt, "head_sha": head_sha,
     }, "Publication receipt producer does not match GitHub's run identity.")
     scan = receipt.get("scan", {})
