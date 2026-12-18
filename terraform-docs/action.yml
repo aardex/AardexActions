@@ -11,10 +11,10 @@ runs:
   using: composite
   steps:
     - name: Setup Terraform
-      uses: hashicorp/setup-terraform@v3
+      uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
 
     - name: Render terraform docs inside the README.md
-      uses: terraform-docs/gh-actions@v1.3.0
+      uses: terraform-docs/gh-actions@aeae0038ed47a547e0c0fca5c059d3335f48fb25 # v1.3.0
       with:
         working-dir: ${{ inputs.directory }}
         output-file: README.md
@@ -33,7 +33,7 @@ runs:
         echo "artifact_name=tfdocs-${uuid}" >> $GITHUB_OUTPUT
 
     - name: Upload artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: ${{ steps.prepare_artifact_content.outputs.artifact_name }}
         path: tfdocs
