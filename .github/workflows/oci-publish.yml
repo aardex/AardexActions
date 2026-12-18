@@ -177,7 +177,7 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.source-ref || github.sha }}
           persist-credentials: false
@@ -284,7 +284,7 @@ jobs:
 
       - name: Load Azure automation credential
         if: steps.auth.outputs.mode == 'legacy'
-        uses: 1password/load-secrets-action@581a835fb51b8e7ec56b71cf2ffddd7e68bb25e0 # v2
+        uses: 1password/load-secrets-action@55bb48c218ea7595f76ba4566718d9d09d9ab9c8 # v5.0.2
         with:
           export-env: true
         env:
@@ -349,7 +349,7 @@ jobs:
       report-id: ${{ steps.scan.outputs.report-artifact-id }}
       report-digest: ${{ steps.scan.outputs.report-artifact-digest }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.resolve.outputs.sha }}
           persist-credentials: false
@@ -366,7 +366,7 @@ jobs:
           fi
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           version: v0.35.0
           driver: docker-container
@@ -374,7 +374,7 @@ jobs:
 
       - name: Build once as an OCI image
         id: build
-        uses: docker/build-push-action@ee4ca427a2f43b6a16632044ca514c076267da23 # v6.19.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         env:
           NUGET_PAT_SECRET: ${{ (inputs.nuget-secret || inputs.publication-policy == 'strict') && secrets.NUGET_PAT || '' }}
           BUILDX_GIT_INFO: 'true'
@@ -411,7 +411,7 @@ jobs:
           echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
 
       - name: Load EN-45 tools at the reusable workflow revision
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: aardex/AardexActions
           # The pinned actionlint predates GitHub.com's reusable-workflow job identity fields.
@@ -459,7 +459,7 @@ jobs:
           retention-days: '30'
 
       - name: Hand the qualified OCI image to the publication job
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ needs.resolve.outputs.image-artifact }}
           path: ${{ runner.temp }}/oci-image.tar
@@ -530,7 +530,7 @@ jobs:
 
       - name: Load Azure automation credential
         if: steps.auth.outputs.mode == 'legacy'
-        uses: 1password/load-secrets-action@581a835fb51b8e7ec56b71cf2ffddd7e68bb25e0 # v2
+        uses: 1password/load-secrets-action@55bb48c218ea7595f76ba4566718d9d09d9ab9c8 # v5.0.2
         with:
           export-env: true
         env:
@@ -558,7 +558,7 @@ jobs:
 
       - name: Retrieve the built OCI image
         if: needs.build.result == 'success'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ needs.resolve.outputs.image-artifact }}
           path: ${{ runner.temp }}/oci
@@ -666,14 +666,14 @@ jobs:
       # already published is requalified, by a remote scan of its own runtime digest.
       - name: Check out the source for requalification exceptions
         if: needs.build.result == 'skipped' && (inputs.publication-policy == 'strict' || inputs.vulnerability-gate != 'off')
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.resolve.outputs.sha }}
           persist-credentials: false
 
       - name: Load the scan action at the reusable workflow revision
         if: needs.build.result == 'skipped' && (inputs.publication-policy == 'strict' || inputs.vulnerability-gate != 'off')
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: aardex/AardexActions
           ref: ${{ fromJSON(toJSON(job)).workflow_sha }}
@@ -711,7 +711,7 @@ jobs:
       - name: Retain the qualified publication receipt
         id: receipt
         if: inputs.publication-policy == 'strict'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ needs.resolve.outputs.receipt-name }}
           path: ${{ steps.tools.outputs.path }}/publication-receipt.json

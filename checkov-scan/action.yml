@@ -48,7 +48,7 @@ runs:
     - name: Scan with Checkov
       id: scan
       continue-on-error: true # Keep the report, then restore the scanner result.
-      uses: bridgecrewio/checkov-action@3f0caf0c3aa9f56ade6b49f6e60b63aaeafb75a3
+      uses: bridgecrewio/checkov-action@172e92467db810283fc976574dcdd08a704bc432
       with:
         directory: ${{ inputs.directory }}
         framework: ${{ inputs.framework }}
@@ -68,7 +68,7 @@ runs:
 
     - name: Keep report for review
       if: ${{ !cancelled() && hashFiles('results.sarif') != '' }}
-      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: ${{ inputs.artifact-name }}
         path: results.sarif
