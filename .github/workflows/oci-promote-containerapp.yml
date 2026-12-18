@@ -12,8 +12,9 @@ on:
       environment:
         description: >-
           GitHub Environment (alpha, beta, prod); its variables supply AZ_RG/AZ_ENV/AZ_SUBSCRIPTION_ID and the credential:
-          OCI_PROMOTE_AUTH_MODE (legacy, the default, or oidc, never for Production) with OCI_PROMOTE_CLIENT_ID for a
-          federated NonProd delivery identity, or OP_ADMIN_VAULT_NAME/AZ_APPR for the legacy automation credential
+          OCI_PROMOTE_AUTH_MODE (legacy, the default, or oidc) with OCI_PROMOTE_CLIENT_ID for a federated delivery
+          identity (Production: only the prod-delivery environment, with a recorded approval), or
+          OP_ADMIN_VAULT_NAME/AZ_APPR for the legacy automation credential
         required: true
         type: string
       image-ref:
@@ -226,14 +227,20 @@ jobs:
           SUBSCRIPTION: ${{ vars.AZ_SUBSCRIPTION_ID }}
           ENVIRONMENT: ${{ inputs.environment }}
           AZ_ENV: ${{ vars.AZ_ENV }}
+          AUTHORIZATION: ${{ steps.approval.outputs.authorization }}
         run: |
           set -euo pipefail
           case "$MODE" in
             legacy) echo 'mode=legacy' >> "$GITHUB_OUTPUT" ;;
             oidc)
-              # Production promotion keeps its own separate scope: no NonProd delivery identity may reach it.
+              # Production promotion keeps its own separate scope. Only the dedicated prod-delivery environment (federated
+              # to the Production Application Deployment identity, INFRA-407 P5) may use OIDC there, and only for a run
+              # whose approval step recorded an independent approval or an explicit break-glass operation record.
               if [[ "${ENVIRONMENT,,}" =~ ^(prod|production|prd)([-_].*)?$ || "${AZ_ENV,,}" =~ ^(prod|prd) ]]; then
-                echo 'OIDC promotion is NonProd only; Production keeps its separate approved scope.' >&2; exit 1
+                [[ "$ENVIRONMENT" == prod-delivery ]] ||
+                  { echo 'Production OIDC promotion uses the prod-delivery environment only.' >&2; exit 1; }
+                [[ "$AUTHORIZATION" == independent-approval || "$AUTHORIZATION" == environment-approval || "$AUTHORIZATION" == bypass ]] ||
+                  { echo 'Production OIDC promotion requires a recorded Production approval.' >&2; exit 1; }
               fi
               [[ "$CLIENT_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ && "$SUBSCRIPTION" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] ||
                 { echo 'OIDC promotion requires OCI_PROMOTE_CLIENT_ID and AZ_SUBSCRIPTION_ID.' >&2; exit 1; }
