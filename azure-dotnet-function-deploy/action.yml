@@ -40,13 +40,13 @@ runs:
   using: composite
   steps:
     - name: Checkout repository
-      uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         token: ${{ inputs.github-token }}
 
 
     - name: Set up Python 3.x
-      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: '3.x'
 
@@ -62,7 +62,7 @@ runs:
         python3 "${{ github.action_path }}/../scripts/azure/update-config.py" --token ${{ inputs.github-token }} --repo ${{ github.repository }} --repo-env ${{ inputs.environment }} --config-path ${{ inputs.config-file-path }}
 
     - name: Setup dotnet
-      uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+      uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
       with:
         dotnet-version: ${{ inputs.dotnet-version }}
 
@@ -96,7 +96,7 @@ runs:
 
     - name: Deploy standard consumption function
       if: ${{ inputs.flex-consumption == 'false' }}
-      uses: azure/functions-action@0bd707f87c0b6385742bab336c74e1afc61f6369 # v1.5.3
+      uses: azure/functions-action@c5060b3b8bb1ebbcb531abd00c822ecbaa8ea656 # v1.5.7
       with:
         app-name: 'func-${{ inputs.func-name }}-${{ inputs.azure-environment }}'
         publish-profile: ${{ inputs.azure-profile }}
@@ -104,7 +104,7 @@ runs:
 
     - name: Deploy flex consumption function
       if: ${{ inputs.flex-consumption == 'true' }}
-      uses: azure/functions-action@0bd707f87c0b6385742bab336c74e1afc61f6369 # v1.5.3
+      uses: azure/functions-action@c5060b3b8bb1ebbcb531abd00c822ecbaa8ea656 # v1.5.7
       with:
         app-name: 'func-${{ inputs.func-name }}-${{ inputs.azure-environment }}'
         publish-profile: ${{ inputs.azure-profile }}

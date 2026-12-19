@@ -258,7 +258,7 @@ jobs:
 
       - name: Load Azure automation credential
         if: steps.auth.outputs.mode == 'legacy'
-        uses: 1password/load-secrets-action@581a835fb51b8e7ec56b71cf2ffddd7e68bb25e0 # v2
+        uses: 1password/load-secrets-action@55bb48c218ea7595f76ba4566718d9d09d9ab9c8 # v5.0.2
         with:
           export-env: true
         env:
@@ -385,7 +385,7 @@ jobs:
 
       - name: Retain the promotion record
         if: always() && steps.record.outcome == 'success'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: oci-promotion-${{ inputs.environment }}-${{ github.run_attempt }}
           path: promotion-record.json
