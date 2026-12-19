@@ -1,0 +1,6 @@
+{
+  "operation": "apply",
+  "environment": "prod",
+  "artifact": "aardex/<repository>/prod/<run-id>/<attempt>/<uuid>",
+  "reason": "<why this plan is applied, for example INFRA-123 rotate the gateway certificate>"
+}

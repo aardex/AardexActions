@@ -143,6 +143,21 @@ class OperationApproval(unittest.TestCase):
         self.refused(fixture(current={'sha': 'r2', 'content': ''}))
         self.assertEqual('2026-12-16T12:00:00Z', run(fixture())['run_created_at'])
 
+    def test_published_examples_are_records_the_verifier_accepts_once_completed(self):
+        examples = pathlib.Path(__file__).resolve().parents[2] / 'production-approval' / 'examples'
+        artifacts = {'apply': 'aardex/Example/prod/123/1/' + '0' * 8 + '-0000-0000-0000-' + '0' * 12,
+                     'promote': DIGEST, 'rollback': DIGEST}
+        self.assertEqual(set(artifacts), {path.stem for path in examples.glob('*.json')})
+        for operation, artifact in artifacts.items():
+            with self.subTest(operation=operation):
+                record = json.loads((examples / f'{operation}.json').read_text())
+                self.assertEqual({'operation', 'environment', 'artifact', 'reason'}, set(record))
+                self.assertEqual((operation, 'prod'), (record['operation'], record['environment']))
+                record['artifact'] = artifact
+                content = {'sha': 'r1', 'content': base64.b64encode(json.dumps(record).encode()).decode()}
+                result = run(fixture(content=content), operation=operation, artifact=artifact)
+                self.assertEqual('independent-approval', result['authorization'])
+
 
 if __name__ == '__main__':
     unittest.main()

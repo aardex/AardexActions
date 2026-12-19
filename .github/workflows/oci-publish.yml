@@ -778,6 +778,19 @@ jobs:
             if [[ "$QUALIFIED" == success ]]; then
               echo 'Promote this exact reference.'
               [[ -z "$RECEIPT" ]] || printf 'Publication receipt %s\n' "$RECEIPT"
+              printf "\n### Production promotion approval\n\nDigest: \`%s\`\n\n" "${REF##*@}"
+              cat <<'MD'
+          Where Production promotion uses `approval-pr`, open a PR to the default branch that adds or updates one
+          record, for example `.github/production/promote-<image-name>.json`. Keep `operation` and `artifact`.
+          Complete the fields marked `<COMPLETE: ...>`: `environment` must equal the `environment` your job passes
+          to `oci-promote-containerapp.yml`, and `reason` explains the promotion.
+
+          ```json
+          MD
+              jq -n '{operation: "promote",
+                environment: "<COMPLETE: environment passed to oci-promote-containerapp, for example prod>",
+                artifact: env.REF, reason: "<COMPLETE: why this image is promoted, for example Release 2.4.0>"}'
+              echo '```'
             else
               echo 'The digest is held. Inspect the failed qualification step before retrying.'
             fi

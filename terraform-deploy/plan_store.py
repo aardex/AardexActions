@@ -231,6 +231,23 @@ def record(store, env):
     return status
 
 
+PRODUCTION = re.compile(r'^(prod|production|prd)([-_].*)?$', re.IGNORECASE)
+
+
+def approval_summary(environment, plan_id):
+    """Ready-to-copy production-approval record for a Production plan; empty for other environments."""
+    if not PRODUCTION.match(environment):
+        return ''
+    record = json.dumps({'operation': 'apply', 'environment': environment, 'artifact': plan_id,
+                         'reason': '<COMPLETE: why this plan is applied>'}, indent=2)
+    return ('\n### Production apply approval\n\n'
+            'To apply this plan with `production-approval`, open a PR to the default branch that adds or updates one '
+            f'record, for example `.github/production/apply-{environment}.json`. Replace only `reason`; '
+            '`operation`, `environment` and `artifact` are this exact plan. After the approved merge, pass the PR '
+            f'number as `approval-pr`, with `environment: {environment}` and this plan ID as `artifact`.\n\n'
+            f'```json\n{record}\n```\n')
+
+
 def emit_output(name, value):
     with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as stream:
         stream.write(f'{name}={value}\n')
@@ -253,6 +270,7 @@ def main():
                              f"Commit: `{env['PLAN_COMMIT']}`; environment: `{env['PLAN_ENVIRONMENT']}`; "
                              f"workspace: `{env['PLAN_WORKSPACE']}`; root: `{env['PLAN_ROOT']}`; "
                              f"Terraform: `{env['PLAN_TERRAFORM_VERSION']}`.\n")
+                stream.write(approval_summary(env['PLAN_ENVIRONMENT'], plan_id))
         elif sys.argv[1] == 'inspect':
             ctx, digest = inspect(store, env)
             for key, value in [('commit', ctx['commit']), ('workspace', ctx['workspace']),

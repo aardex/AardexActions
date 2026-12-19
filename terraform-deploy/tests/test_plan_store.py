@@ -217,6 +217,36 @@ esac
         self.assertNotIn(self.payload.decode(), published)
         self.assertNotIn('fixture-token', published)
 
+    def test_production_plan_summary_offers_the_exact_approval_record(self):
+        for environment, offered in (('prod', True), ('prod-weu', True), ('Production', True), ('alpha', False),
+                                     ('product', False)):
+            with self.subTest(environment=environment):
+                summary = self.dir / 'summary'
+                summary.write_text('')
+                (self.dir / 'tfplan.tfplan').write_bytes(self.payload)
+                env = {**self.env, 'PLAN_ENVIRONMENT': environment, 'PLAN_STORAGE_ACCOUNT': 'validaccount',
+                       'GITHUB_OUTPUT': str(self.dir / 'outputs'), 'GITHUB_STEP_SUMMARY': str(summary)}
+                cwd = os.getcwd()
+                try:
+                    os.chdir(self.dir)
+                    with mock.patch.dict(os.environ, env, clear=True), \
+                         mock.patch.object(sys, 'argv', ['tool', 'publish']), \
+                         mock.patch.object(store_module, 'token', return_value='fixture-token'), \
+                         mock.patch.object(store_module, 'BlobStore', return_value=FakeBlobs()), \
+                         contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        self.assertEqual(store_module.main(), 0)
+                finally:
+                    os.chdir(cwd)
+                report = summary.read_text()
+                plan_id = report.split('Stored plan ID: `', 1)[1].split('`', 1)[0]
+                self.assertEqual(offered, '### Production apply approval' in report)
+                if offered:
+                    record = json.loads(report.split('```json\n', 1)[1].split('\n```', 1)[0])
+                    self.assertEqual({'operation': 'apply', 'environment': environment, 'artifact': plan_id},
+                                     {k: record[k] for k in ('operation', 'environment', 'artifact')})
+                    self.assertIn('<COMPLETE:', record['reason'])
+                    self.assertNotIn(self.payload.decode(), report)
+
     def test_atomic_claim_allows_only_one_concurrent_attempt(self):
         self.publish()
         results = []
