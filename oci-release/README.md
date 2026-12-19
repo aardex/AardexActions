@@ -53,6 +53,9 @@ changing one variable.
   `contents: read` and `actions: read`. Keep the publisher and promoter pins aligned. An authorized rerun of an
   expired stage can reuse the same root and produce a fresh receipt.
 - Configure required reviewers and use `require-approval: true` wherever approval is required.
+  Where Environment reviewers are unavailable (GitHub Team private repositories), pass `approval-pr` instead; a
+  qualified publish Summary includes a ready-to-copy [`production-approval`](../production-approval/README.md)
+  `promote` record with the exact image reference, leaving only `environment` and `reason` to complete.
   The promoter checks ACA registry access before an update and waits for a provisioned, healthy revision
   (`oci-release/aca-rollout.sh`). The candidate qualifies before it serves traffic:
   - **Single revision mode:** ACA keeps the previous ready revision serving until the candidate passes its readiness

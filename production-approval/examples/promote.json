@@ -1,0 +1,6 @@
+{
+  "operation": "promote",
+  "environment": "prod",
+  "artifact": "acradxinframgmeun.azurecr.io/<image-name>@sha256:<64-hex-digest>",
+  "reason": "<why this image is promoted, for example Release 2.4.0>"
+}

@@ -1,0 +1,6 @@
+{
+  "operation": "rollback",
+  "environment": "prod",
+  "artifact": "acradxinframgmeun.azurecr.io/<image-name>@sha256:<64-hex-digest-of-the-prior-root>",
+  "reason": "<why the prior image is restored, for example INC-42 revert Release 2.4.0>"
+}

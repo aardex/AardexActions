@@ -566,6 +566,13 @@ sys.exit(97)
                 self.assertIn(f'| Vulnerability scan outcome | `{scan or "missing"}` |', report)
                 self.assertEqual(promotable, 'Promote this exact reference' in report)
                 self.assertEqual(not promotable, 'The digest is held' in report)
+                self.assertEqual(promotable, '### Production promotion approval' in report)
+                if promotable:
+                    record = json.loads(report.split('```json\n', 1)[1].split('\n```', 1)[0])
+                    self.assertEqual(('promote', REF), (record['operation'], record['artifact']))
+                    self.assertTrue(record['environment'].startswith('<COMPLETE:'))
+                    self.assertTrue(record['reason'].startswith('<COMPLETE:'))
+                    self.assertIn(f'Digest: `{DIGEST}`', report)
 
 
 class ManifestCompatibility(Step):
