@@ -1,0 +1,27 @@
+name: Operation approval pilot
+
+on:
+  workflow_dispatch:
+    inputs:
+      artifact:
+        description: Dummy sha256 digest (not deployed)
+        required: true
+        type: string
+      reason:
+        description: Why this operation is requested
+        required: true
+        type: string
+  issue_comment:
+    types: [created]
+
+jobs:
+  pilot:
+    permissions:
+      issues: write
+      actions: write
+    uses: aardex/AardexActions/.github/workflows/operation-issueops-pilot.yml@0000000000000000000000000000000000000000 # replace with the pilot SHA
+    with:
+      artifact: ${{ inputs.artifact }}
+      reason: ${{ inputs.reason }}
+      approvers: ${{ vars.ISSUEOPS_PILOT_APPROVERS }}
+      bypass-users: ${{ vars.ISSUEOPS_PILOT_BYPASS_USERS }}

@@ -1,0 +1,120 @@
+name: Production approval IssueOps pilot (no deployment)
+
+on:
+  workflow_call:
+    inputs:
+      artifact:
+        type: string
+        description: Dummy sha256 digest to promote in the pilot
+      reason:
+        type: string
+        description: Reason shown to the approver
+      approvers:
+        type: string
+        description: JSON array of authorized pilot approver account IDs
+        required: true
+      bypass-users:
+        type: string
+        description: JSON array of authorized pilot break-glass account IDs
+        default: '[]'
+
+permissions:
+  issues: write
+  actions: write # Read the request run and consume its single-use proof.
+
+jobs:
+  pilot:
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      github.ref_protected && github.run_attempt == '1' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'issue_comment' && github.event.action == 'created' &&
+        !github.event.issue.pull_request && startsWith(github.event.issue.body, '<!-- aardex-issueops-pilot/v1 run=') &&
+        contains(fromJSON('["/approve", "/reject", "/break-glass"]'), github.event.comment.body)))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: issueops-pilot-${{ github.event_name }}-${{ github.event.issue.number || github.run_id }}
+      cancel-in-progress: false
+    steps:
+      - name: Load pilot logic at the reusable workflow revision
+        env:
+          TOOLS_SHA: ${{ fromJSON(toJSON(job)).workflow_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$TOOLS_SHA" =~ ^[0-9a-f]{40}$ ]]
+          curl --fail --silent --show-error --retry 2 --max-time 30 \
+            "https://raw.githubusercontent.com/aardex/AardexActions/$TOOLS_SHA/production-approval/issueops-pilot.cjs" \
+            --output "$RUNNER_TEMP/issueops-pilot.cjs"
+          printf 'ISSUEOPS_WORKFLOW_SHA=%s\n' "$TOOLS_SHA" >> "$GITHUB_ENV"
+
+      - name: Create approval issue
+        if: github.event_name == 'workflow_dispatch'
+        id: request
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          ARTIFACT: ${{ inputs.artifact }}
+          REASON: ${{ inputs.reason }}
+        with:
+          script: |
+            await require(`${process.env.RUNNER_TEMP}/issueops-pilot.cjs`).request({
+              github, context, core, revision: process.env.ISSUEOPS_WORKFLOW_SHA,
+              artifact: process.env.ARTIFACT, reason: process.env.REASON
+            });
+
+      - name: Bind request to this issue
+        if: steps.request.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.request.outputs.proof }}
+          path: ${{ runner.temp }}/issueops-request.json
+          if-no-files-found: error
+          retention-days: 4
+          overwrite: false
+
+      - name: Announce ready for decision
+        if: steps.request.outcome == 'success'
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          ISSUE_NUMBER: ${{ steps.request.outputs.number }}
+        with:
+          script: |
+            await require(`${process.env.RUNNER_TEMP}/issueops-pilot.cjs`).ready({
+              github, context, number: Number(process.env.ISSUE_NUMBER)
+            });
+
+      - name: Verify and consume the decision
+        if: github.event_name == 'issue_comment'
+        id: decision
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          APPROVERS: ${{ inputs.approvers }}
+          BYPASS_USERS: ${{ inputs.bypass-users }}
+        with:
+          script: |
+            await require(`${process.env.RUNNER_TEMP}/issueops-pilot.cjs`).decide({
+              github, context, core, revision: process.env.ISSUEOPS_WORKFLOW_SHA,
+              approvers: process.env.APPROVERS, bypassUsers: process.env.BYPASS_USERS
+            });
+
+      - name: Simulate the exact approved operation (no cloud access)
+        id: execution
+        if: steps.decision.outputs.decision == 'independent-approval' || steps.decision.outputs.decision == 'bypass'
+        env:
+          ARTIFACT: ${{ steps.decision.outputs.artifact }}
+        run: |
+          printf 'Simulated promote to issueops-pilot of %s\n' "$ARTIFACT"
+          # Reserve the all-zero dummy digest for exercising the failure report.
+          [[ "$ARTIFACT" != "sha256:$(printf '%064d' 0)" ]]
+
+      - name: Record the result on the issue
+        if: always() && steps.decision.outputs.decision != ''
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          DECISION: ${{ steps.decision.outputs.decision }}
+          RESULT: ${{ steps.execution.outcome }}
+        with:
+          script: |
+            await require(`${process.env.RUNNER_TEMP}/issueops-pilot.cjs`).report({
+              github, context, decision: process.env.DECISION, result: process.env.RESULT
+            });
