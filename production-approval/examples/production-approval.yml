@@ -1,0 +1,24 @@
+name: Production approval
+on:
+  issue_comment:
+    types: [created]
+permissions: {}
+jobs:
+  respond:
+    if: >-
+      github.event.issue.user.login == 'github-actions[bot]' && startsWith(github.event.comment.body, '/') &&
+      contains(github.event.issue.labels.*.name, 'production-approval')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: production-approval-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write # answers and closes the request
+      actions: write # re-runs the approved run
+    steps:
+      - uses: aardex/AardexActions/production-approval/respond@<sha>
+        with:
+          approvers: ${{ vars.PRODUCTION_APPROVERS }}
+          break-glass: ${{ vars.PRODUCTION_BREAK_GLASS }}

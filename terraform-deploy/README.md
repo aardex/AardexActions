@@ -25,7 +25,7 @@ This composite action supports legacy deploys and an opt-in reviewed plan/apply 
 
 The unified action delegates reviewed apply to a common immutable `terraform-apply-saved` revision in both authentication modes. The plan outputs include `plan-id`, `plan-sha256`, `plan-commit`, `plan-workspace` and `plan-root`. Apply verifies the saved plan bytes and execution context.
 
-For a Production `plan-environment` (`prod`, `production` or `prd`, optionally with a `-`/`_` suffix), the stored-plan summary also shows a ready-to-copy [`production-approval`](../production-approval/README.md) `apply` record prefilled with the environment and plan ID; only `reason` needs completing.
+Before a Production `reviewed-apply`, run [`production-approval`](../production-approval/README.md) with `operation: apply` and this plan ID as `artifact`.
 
 Terraform 1.13.3 initializes and validates the root, then saves `tfplan.tfplan`. The default job summary shows resource operations and changed attribute names, and hides attribute values, resource instance keys, Terraform outputs and provider IDs. Counts are included. Apply shows resource completion/failure and aggregate counts. Terraform JSON, text diagnostics and binary plans do not go to the log or ordinary artifacts. The diagnostic renderer reports recognized error categories, resource addresses and source locations. Provider messages, snippets and values stay in restricted execution files.
 

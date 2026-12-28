@@ -1,9 +1,8 @@
 name: OCI promote to Container Apps
 
 # Reusable workflow (EN-45). Deploys an already published, content-addressed image to Azure Container Apps in one
-# GitHub Environment. It never builds. The GitHub Environment's protection rules provide the human approval; with
-# require-approval the workflow also proves, from GitHub's own record, that this run was approved for this
-# environment before anything changes, and writes who approved which digest into the promotion record.
+# GitHub Environment. It never builds. With require-approval, one independent approver approves this run in its GitHub
+# issue (production-approval) before anything changes; the promotion record keeps who approved which digest.
 # Rollback is the same workflow with the previous digest from an earlier promotion record.
 
 on:
@@ -61,22 +60,10 @@ on:
         type: string
         default: ''
       require-approval:
-        description: Fail before any change unless GitHub recorded an approval of this run for this environment
+        description: Production only. Fail before any change until this run is approved in its GitHub issue (needs issues write)
         required: false
         type: boolean
         default: false
-      approval-pr:
-        description: >-
-          Merged operation PR whose reviewed .github/production record authorizes this exact promotion or rollback
-          (GitHub Team private repositories, where Environment required reviewers are unavailable)
-        required: false
-        type: string
-        default: ''
-      approval-team:
-        description: Team (org/team) that CODEOWNERS and code-owner review require to approve operation records
-        required: false
-        type: string
-        default: aardex/developers
       wait-for-replicas:
         description: Require at least one running replica of the new revision (disable for scale-to-zero apps)
         required: false
@@ -99,7 +86,7 @@ on:
 permissions:
   contents: read
   actions: read
-  pull-requests: read # approval-pr: read the operation PR, its files and reviews
+  issues: write # require-approval: opens, reads and closes the approval request
   id-token: write # OCI_PROMOTE_AUTH_MODE=oidc only
 
 env:
@@ -162,43 +149,25 @@ jobs:
             echo "digest=$digest"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Prove the environment approval of this run
+      - name: Require the Production approval of this run
         id: approval
+        if: inputs.require-approval || inputs.promotion-policy == 'historical-rollback'
         env:
           GH_TOKEN: ${{ github.token }}
-          REQUIRED: ${{ inputs.require-approval || inputs.promotion-policy == 'historical-rollback' }}
-          ENVIRONMENT: ${{ inputs.environment }}
-          RUN_URL: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/approvals
-          APPROVAL_PR: ${{ inputs.approval-pr }}
-          APPROVAL_TEAM: ${{ inputs.approval-team }}
+          PRODUCTION_APPROVERS: ${{ vars.PRODUCTION_APPROVERS }}
+          PRODUCTION_BREAK_GLASS: ${{ vars.PRODUCTION_BREAK_GLASS }}
+          TARGET: ${{ inputs.environment }}
           IMAGE_REF: ${{ inputs.image-ref }}
           OPERATION: ${{ inputs.promotion-policy == 'historical-rollback' && 'rollback' || 'promote' }}
           # The pinned actionlint predates GitHub.com's reusable-workflow job identity fields.
           TOOLS_SHA: ${{ fromJSON(toJSON(job)).workflow_sha }}
         run: |
           set -euo pipefail
-          approvals="$(gh api "$RUN_URL" | jq -c --arg env "$ENVIRONMENT" \
-            '[.[] | select(.state == "approved") | select(any(.environments[]; (.name | ascii_downcase) == ($env | ascii_downcase))) | {user: .user.login, comment: .comment}]')"
-          authorization="$([[ "$(jq length <<<"$approvals")" -gt 0 ]] && echo environment-approval || echo none)"
-          if [[ -n "${APPROVAL_PR:-}" ]]; then
-            [[ "$APPROVAL_PR" =~ ^[0-9]+$ && "$TOOLS_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo 'Invalid approval PR or tools revision.' >&2; exit 1; }
-            verifier="$(mktemp "$RUNNER_TEMP/operation-approval.XXXXXXXX.py")"
-            curl --fail --silent --show-error --retry 2 --max-time 30 --output "$verifier" \
-              "https://raw.githubusercontent.com/aardex/AardexActions/$TOOLS_SHA/release-management/operation_approval.py"
-            record="$(python3 "$verifier" --pr "$APPROVAL_PR" --operation "$OPERATION" --team "$APPROVAL_TEAM" \
-              --environment "$ENVIRONMENT" --artifact "$IMAGE_REF")"
-            approvals="$(jq -c --argjson env "$approvals" '$env + [.approvals[] | {user, comment: ("operation PR #\(.pr) " + .record)}]' <<<"$record")"
-            # independent-approval or bypass (break-glass merge without approval); a bypass adds no approver.
-            authorization="$(jq -r '.authorization' <<<"$record")"
-            echo "operation=$(jq -c '{pr, record, merge_sha, authorization, bypass_actor}' <<<"$record")" >> "$GITHUB_OUTPUT"
-          fi
-          echo "approvals=$approvals" >> "$GITHUB_OUTPUT"
-          echo "authorization=$authorization" >> "$GITHUB_OUTPUT"
-          if [[ "$REQUIRED" == 'true' && "$authorization" == none ]]; then
-            echo "No recorded human approval for environment '$ENVIRONMENT' in this run." >&2
-            echo 'Pass approval-pr (reviewed operation record) or configure Environment reviewers; promotion stops before any change.' >&2
-            exit 1
-          fi
+          [[ "$TOOLS_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo 'Reusable workflow SHA is unavailable.' >&2; exit 1; }
+          tool="$(mktemp "$RUNNER_TEMP/issue-approval.XXXXXXXX")"
+          curl --fail --silent --show-error --retry 2 --max-time 30 --output "$tool" \
+            "https://raw.githubusercontent.com/aardex/AardexActions/$TOOLS_SHA/production-approval/issue_approval.py"
+          python3 -I "$tool" verify --operation "$OPERATION" --environment "$TARGET" --artifact "$IMAGE_REF"
 
       - name: Load EN-45 tools at the reusable workflow revision
         id: tools
@@ -227,7 +196,7 @@ jobs:
           SUBSCRIPTION: ${{ vars.AZ_SUBSCRIPTION_ID }}
           ENVIRONMENT: ${{ inputs.environment }}
           AZ_ENV: ${{ vars.AZ_ENV }}
-          AUTHORIZATION: ${{ steps.approval.outputs.authorization }}
+          AUTHORIZATION: ${{ steps.approval.outputs.record && fromJSON(steps.approval.outputs.record).authorization || 'none' }}
         run: |
           set -euo pipefail
           case "$MODE" in
@@ -235,11 +204,11 @@ jobs:
             oidc)
               # Production promotion keeps its own separate scope. Only the dedicated prod-delivery environment (federated
               # to the Production Application Deployment identity, INFRA-407 P5) may use OIDC there, and only for a run
-              # whose approval step recorded an independent approval or an explicit break-glass operation record.
+              # whose approval step recorded an independent approval or an explicit break-glass.
               if [[ "${ENVIRONMENT,,}" =~ ^(prod|production|prd)([-_].*)?$ || "${AZ_ENV,,}" =~ ^(prod|prd) ]]; then
                 [[ "$ENVIRONMENT" == prod-delivery ]] ||
                   { echo 'Production OIDC promotion uses the prod-delivery environment only.' >&2; exit 1; }
-                [[ "$AUTHORIZATION" == independent-approval || "$AUTHORIZATION" == environment-approval || "$AUTHORIZATION" == bypass ]] ||
+                [[ "$AUTHORIZATION" == independent-approval || "$AUTHORIZATION" == bypass ]] ||
                   { echo 'Production OIDC promotion requires a recorded Production approval.' >&2; exit 1; }
               fi
               [[ "$CLIENT_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ && "$SUBSCRIPTION" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] ||
@@ -349,23 +318,22 @@ jobs:
           POLICY: ${{ inputs.promotion-policy }}
           RECEIPT: ${{ inputs.publication-receipt }}
           ROLLBACK_REASON: ${{ inputs.rollback-reason }}
-          APPROVALS: ${{ steps.approval.outputs.approvals || '[]' }}
-          AUTHORIZATION: ${{ steps.approval.outputs.authorization || 'none' }}
-          OPERATION_PR: ${{ steps.approval.outputs.operation || 'null' }}
+          APPROVAL: ${{ steps.approval.outputs.record || 'null' }}
           APPS: ${{ steps.rollout.outputs.apps || '[]' }}
           OUTCOME: ${{ steps.rollout.outcome }}
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
-          ACTOR: ${{ github.triggering_actor }}
+          ACTOR: ${{ github.actor }} # an approved run is restarted by github-actions[bot]
         run: |
           set -euo pipefail
           record="$(jq -cn --arg env "$ENVIRONMENT" --arg ref "$IMAGE_REF" --arg digest "$DIGEST" --arg rev "$REVISION" \
             --arg source "$SOURCE" --arg runtime "$RUNTIME_DIGEST" --arg policy "$POLICY" \
-            --arg receipt "$RECEIPT" --arg reason "$ROLLBACK_REASON" --argjson approvals "$APPROVALS" --arg authorization "${AUTHORIZATION:-none}" --argjson operation "${OPERATION_PR:-null}" --argjson apps "$APPS" --arg outcome "$OUTCOME" \
+            --arg receipt "$RECEIPT" --arg reason "$ROLLBACK_REASON" --argjson approval "$APPROVAL" --argjson apps "$APPS" --arg outcome "$OUTCOME" \
             --arg run "$RUN" --arg actor "$ACTOR" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             '{schema:"aardex.oci-promotion/v1", environment:$env, image_ref:$ref, digest:$digest, source_sha:$rev,
               source_repository:$source, runtime_digest:$runtime, promotion_policy:$policy,
               publication_receipt:($receipt | select(length > 0) // null),
-              rollback_reason:($reason | select(length > 0) // null), outcome:$outcome, authorization:$authorization, operation_pr:$operation, approvals:$approvals, triggered_by:$actor, run:$run,
+              rollback_reason:($reason | select(length > 0) // null), outcome:$outcome, authorization:($approval.authorization // "none"), approval_issue:$approval.url,
+              bypass_actor:$approval.bypass_actor, approvals:($approval.approvals // []), triggered_by:$actor, run:$run,
               recorded_at:$at, apps:$apps}')"
           echo "record=$record" >> "$GITHUB_OUTPUT"
           printf '%s\n' "$record" > promotion-record.json
@@ -373,8 +341,7 @@ jobs:
             echo "## OCI promotion — \`$ENVIRONMENT\` ($OUTCOME)"
             echo
             echo "- Image: \`$IMAGE_REF\` (source \`$REVISION\`)"
-            echo "- Authorization: **${AUTHORIZATION:-none}**$([[ "${AUTHORIZATION:-}" == bypass ]] && echo ' (admin bypass, no independent approval)')"
-            echo "- Approvals: \`$(jq -c . <<<"$APPROVALS")\`"
+            jq -r '"- Authorization: **\(.authorization // "none")** \(.url // "")"' <<<"$APPROVAL"
             echo
             echo '| App | Status | Previous revision | Candidate revision | Health | Restoration |'
             echo '| --- | --- | --- | --- | --- | --- |'

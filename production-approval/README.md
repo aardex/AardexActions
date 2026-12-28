@@ -1,79 +1,75 @@
 # Production operation approval
 
-GitHub Team does not offer Environment required reviewers for private repositories. Production apply, promotion and
-rollback therefore reuse the Managed Release approval model: an independent human approves a PR at its exact head.
+A Production apply, promotion or rollback needs one independent approval, given in a GitHub issue. NonProd operations
+and Terraform plans do not use this action.
 
-1. Before the operation, open a PR to the protected trunk. It adds or updates exactly one record:
+## For operators
 
-   ```json
-   // .github/production/<name>.json
-   {"operation": "promote", "environment": "prod",
-    "artifact": "acradxinframgmeun.azurecr.io/mma-backend-api@sha256:<digest>",
-    "reason": "Release 2.4.0"}
+1. Start the Production workflow as usual. It opens a `[Production approval]` issue and stops as *failed* with
+   "Waiting for approval". Nothing has changed yet.
+2. Ask an approver to review the run and comment on the issue:
+
+   | Command | Who | Effect |
+   | --- | --- | --- |
+   | `/approve` | An approver who did not start the run | Runs the operation once |
+   | `/reject` | An approver, a break-glass user or the requester | Closes the request |
+   | `/break-glass <reason>` | A break-glass user, including the requester | Runs once, recorded without an approver |
+
+3. The same run restarts by itself, on the same commit and with the same inputs. If it does not, use
+   **Re-run failed jobs** on the run.
+
+A refused command gets a reply with the reason. A request expires after 72 hours. Each approval works once: to
+retry a failed operation, use **Re-run all jobs**, which opens a new request.
+
+## Set up a repository
+
+1. Two Actions variables hold GitHub logins separated by commas. Set them for the organization:
+   - `PRODUCTION_APPROVERS`: the members of `aardex/developers`
+   - `PRODUCTION_BREAK_GLASS`: the members of `aardex/admin-bypassing`
+2. Copy [`examples/production-approval.yml`](examples/production-approval.yml) to `.github/workflows/` on the default
+   branch and set the reviewed commit.
+3. In the Production job, before the first change:
+
+   ```yaml
+   permissions:
+     contents: read
+     actions: read # who started the run
+     issues: write # the approval request
+   steps:
+     - uses: aardex/AardexActions/production-approval@<sha>
+       with:
+         operation: apply # or promote, rollback
+         environment: prod
+         artifact: ${{ inputs.plan_id }} # or an image digest, or repository@commit
+         approvers: ${{ vars.PRODUCTION_APPROVERS }}
+         break-glass: ${{ vars.PRODUCTION_BREAK_GLASS }}
    ```
 
-   - `operation` is `promote`, `rollback` or `apply`.
-   - `environment` is the exact value the operation passes: the `environment` given to `oci-promote-containerapp.yml`,
-     or the Terraform `plan-environment`.
-   - `artifact` is the exact image reference with its digest, or the saved Terraform plan ID produced by the
-     Production plan, which itself needs no approval.
-   - `reason` is free text recorded with the approval.
+   Keep this step in the job that changes Production, so that every retry needs a new approval. If the approval is a
+   separate job, publish its `attempt` output and add this condition to the Production job. Otherwise GitHub can
+   re-run that job alone, without a new approval:
 
-   Start from a generated record rather than typing identifiers:
-   - **Terraform apply:** a `reviewed-plan` or `reviewed-destroy-plan` run of `terraform-deploy` for an environment
-     named `prod`, `production` or `prd` (optionally with a `-`/`_` suffix) adds a *Production apply approval* block
-     to the job Summary. It is prefilled with that environment and the saved plan ID; complete only `reason`.
-   - **OCI promotion:** a qualified `oci-publish.yml` run adds a *Production promotion approval* block to its Summary
-     with the exact image reference and digest. Complete the fields marked `<COMPLETE: ...>`: `environment` and
-     `reason`. The publisher cannot know which environment the promotion job uses.
-   - **Templates:** [`examples/apply.json`](examples/apply.json), [`examples/promote.json`](examples/promote.json) and
-     [`examples/rollback.json`](examples/rollback.json) show each shape; replace every `<...>` value. `rollback`
-     applies to `promotion-policy: historical-rollback`; redeploying a retained root through the strict policy is a
-     `promote` of that root. Take its reference from the earlier promotion record.
+   ```yaml
+   if: >-
+     !cancelled() && !failure() && (needs.production-approval.result == 'skipped' ||
+     needs.production-approval.outputs.attempt == github.run_attempt)
+   ```
 
-   The verifier compares `operation`, `environment` and `artifact` exactly, so an unedited placeholder fails closed.
-   Reusing one path per operation and environment (for example `.github/production/apply-prod.json`) keeps the
-   history readable; any updated record revokes the earlier approval at that path.
+   With `oci-promote-containerapp.yml`, set `require-approval: true` instead of adding this step.
+4. Allow only the default branch on the Production environment. Otherwise a workflow changed on another branch could
+   skip the approval.
 
-2. One member of the approver team approves the exact head, then a human merges it.
-   - CODEOWNERS (`/.github/production/ @aardex/developers`) together with code-owner review on the trunk ruleset
-     restricts who can approve.
-   - Last-push approval and the author restriction keep the approval independent.
+## What is checked
 
-3. Run the operation with that PR number.
-   - For OCI promotion and rollback, pass `approval-pr` to `oci-promote-containerapp.yml`.
-   - For Terraform reviewed-apply, run `aardex/AardexActions/production-approval@<sha>` with `operation: apply`, the
-     plan environment as `environment` and the plan ID as `artifact`, before the apply step.
+The Production job checks everything itself before it starts. The comment workflow only explains refusals and restarts
+the run.
 
-The operation fails before any change unless all of these hold:
-- **Binding:** the merged record matches the requested operation, environment and artifact exactly.
-- **Independent approval:** the exact final head is approved by a human other than the author. The operator approved
-  nothing.
-- **Authorized team:** CODEOWNERS at the merge commit assigns the record path to exactly `@<team>`, and the default
-  branch's rules require code-owner review, last-push approval and dismissal of stale reviews. GitHub therefore
-  guarantees a team member approved. The default `GITHUB_TOKEN` cannot read team membership, so this enforcement is
-  the membership check.
-- **Freshness:** the run started within `max-age-hours` (default 72) of the merge, and the record is still the current
-  version on the default branch. A later record revokes the approval. Re-run attempts keep their run's creation
-  time, so retries of the same operation stay valid. No state store is needed.
+- **Exact operation:** the request belongs to this run, operation, environment and artifact. A re-run keeps the commit
+  and the inputs.
+- **Approver:** listed in the variable, `maintain` or `admin` on the repository, and not someone who started the run. A bot cannot start a
+  Production operation.
+- **Integrity:** the request was opened by GitHub Actions and never edited. The comment was written by a person and
+  never edited. A rejection wins over an approval.
+- **Single use:** the issue is closed before the operation starts. If that fails, the operation does not start.
 
-**Evidence.** An approval counts as independent only if GitHub's own `reviewDecision` for the merged operation PR is
-`APPROVED` and an approving human review covers the exact final head; the reviewer can be neither the author nor the
-operator. The rules require a code-owner review and CODEOWNERS assigns the record only to the authorized team, so a
-non-owner's approval leaves the decision `REVIEW_REQUIRED`. A token that can see teams must also find the team in
-the review's `onBehalfOf`; `GITHUB_TOKEN` sees no teams. Qualified with `GITHUB_TOKEN` (owner-approved PR:
-`APPROVED`; bypass-merged PRs: `REVIEW_REQUIRED`).
-
-**Break-glass.** The admin-bypass group stays available for exceptional operations.
-- A record merged without a qualifying approval, which the rules only allow through the admin bypass, is accepted as
-  `authorization: bypass`. The merging actor is recorded as `bypass_actor` and the approver list stays empty.
-- A normal operation reports `authorization: independent-approval`.
-- The promotion record, the step summary and a workflow warning all show the distinction. GitHub's rule-suite audit
-  log keeps the bypass event.
-
-**Permissions.** A job that calls the reusable workflow or this action must grant `contents: read`,
-`pull-requests: read` and `actions: read`.
-
-**Activation.** Keep Production approval paths inactive until the approver team's membership is confirmed.
-
-Alpha and Beta do not use this.
+The issue, the run summary and the OCI promotion record keep the approver. Break-glass is reported as `bypass`.
