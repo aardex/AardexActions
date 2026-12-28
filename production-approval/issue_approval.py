@@ -194,6 +194,9 @@ def verify(github, args, env, approvers, break_glass, now):
             raise Refused('Operation, environment and artifact must be plain identifiers.')
     if not approvers:
         raise Refused('No Production approvers are configured (PRODUCTION_APPROVERS).')
+    if env['GITHUB_ACTOR'].endswith('[bot]'):
+        # Without a known requester, nobody can prove that the approver is independent.
+        raise Refused('A person must start a Production operation.')
     run_id = int(env['GITHUB_RUN_ID'])
     run_url = f'{env["GITHUB_SERVER_URL"]}/{env["GITHUB_REPOSITORY"]}/actions/runs/{run_id}'
     wanted = digest(args.operation, args.environment, args.artifact)

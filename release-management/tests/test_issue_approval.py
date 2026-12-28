@@ -75,9 +75,9 @@ class IssueApproval(unittest.TestCase):
         self.github = FakeGitHub()
         self.waiting()
 
-    def verify(self, attempt=2, now=NOW, run='7', people=PEOPLE, **args):
+    def verify(self, attempt=2, now=NOW, run='7', people=PEOPLE, actor='Alice', **args):
         env = {'GITHUB_RUN_ID': run, 'GITHUB_RUN_ATTEMPT': str(attempt), 'GITHUB_SHA': 'a' * 40,
-               'GITHUB_TRIGGERING_ACTOR': 'Alice', 'GITHUB_SERVER_URL': 'https://github.com',
+               'GITHUB_ACTOR': actor, 'GITHUB_TRIGGERING_ACTOR': 'Alice', 'GITHUB_SERVER_URL': 'https://github.com',
                'GITHUB_REPOSITORY': 'o/r'}
         return approval.verify(self.github, Namespace(**{**ARGS, **args}), env, *people, now)
 
@@ -190,6 +190,10 @@ class IssueApproval(unittest.TestCase):
             self.verify()
         with self.assertRaisesRegex(approval.Refused, 'No Production approvers'):
             self.verify(people=(set(), {'root'}))
+
+    def test_run_started_by_a_bot_is_refused(self):
+        with self.assertRaisesRegex(approval.Refused, 'A person must start'):
+            self.verify(actor='github-actions[bot]')
 
     def test_markup_in_identifiers_is_refused(self):
         for artifact in ('a` | @all', 'a b', 'a\nb', ''):

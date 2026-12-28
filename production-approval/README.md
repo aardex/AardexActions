@@ -56,7 +56,8 @@ the run.
 
 - **Exact operation:** the request belongs to this run, operation, environment and artifact. A re-run keeps the commit
   and the inputs.
-- **Approver:** listed in the variable, `maintain` or `admin` on the repository, and not someone who started the run.
+- **Approver:** listed in the variable, `maintain` or `admin` on the repository, and not someone who started the run. A bot cannot start a
+  Production operation.
 - **Integrity:** the request was opened by GitHub Actions and never edited. The comment was written by a person and
   never edited. A rejection wins over an approval.
 - **Single use:** the issue is closed before the operation starts. If that fails, the operation does not start.
