@@ -70,25 +70,32 @@ class Promote(Step):
             with self.subTest(ref=ref):
                 self.assertNotEqual(0, self.validate(ref).returncode)
 
-    def approval(self, records, required='true', environment='prod'):
-        self.fake('gh', json.dumps(records))
-        return self.run_step(self.WF, 'Prove the environment approval of this run', GH_TOKEN='x',
-                             REQUIRED=required, ENVIRONMENT=environment, RUN_URL='repos/o/r/actions/runs/1/approvals')
+    def test_approval_is_required_before_any_azure_access(self):
+        workflow = yaml.safe_load((ROOT / '.github' / 'workflows' / self.WF).read_text())
+        steps = workflow['jobs']['promote']['steps']
+        ids = [s.get('id') for s in steps]
+        gate = steps[ids.index('approval')]
+        self.assertEqual("inputs.require-approval || inputs.promotion-policy == 'historical-rollback'", gate['if'])
+        self.assertNotIn('continue-on-error', gate)
+        self.assertLess(ids.index('approval'), ids.index('auth'))
+        for later in steps[ids.index('approval') + 1:ids.index('rollout') + 1]:
+            self.assertNotIn('always()', str(later.get('if', '')))
 
-    def record(self, state='approved', env='prod'):
-        return {'state': state, 'comment': 'ok', 'user': {'login': 'reviewer'}, 'environments': [{'name': env}]}
+    def promotion_record(self, approval):
+        self.run_step(self.WF, 'Write the promotion record', ENVIRONMENT='prod', IMAGE_REF=REF, DIGEST=DIGEST,
+                      REVISION=SHA, SOURCE=REPO_URL, RUNTIME_DIGEST=DIGEST, POLICY='strict', RECEIPT='', RUN='r',
+                      ROLLBACK_REASON='', APPROVAL=approval, APPS='[]', OUTCOME='success', ACTOR='alice',
+                      GITHUB_STEP_SUMMARY=str(self.dir / 'summary')).check_returncode()
+        return json.loads((self.dir / 'promotion-record.json').read_text())
 
-    def test_prod_requires_a_recorded_approval_for_that_environment(self):
-        self.assertNotEqual(0, self.approval([]).returncode)
-        self.assertNotEqual(0, self.approval([self.record(state='rejected')]).returncode)
-        self.assertNotEqual(0, self.approval([self.record(env='beta')]).returncode)
-        result = self.approval([self.record(env='Prod')])
-        self.assertEqual(0, result.returncode, result.stderr)
-        self.assertEqual([{'user': 'reviewer', 'comment': 'ok'}], json.loads(self.outputs()['approvals']))
-
-    def test_unrequired_approval_is_only_recorded_and_names_are_data(self):
-        self.assertEqual(0, self.approval([], required='false').returncode)
-        self.assertEqual(0, self.approval([self.record(env='a"b')], environment='a"b').returncode)
+    def test_promotion_record_keeps_the_authorization(self):
+        record = self.promotion_record('null')
+        self.assertEqual(('none', None, []), tuple(record[k] for k in ('authorization', 'approval_issue', 'approvals')))
+        record = self.promotion_record(json.dumps({'authorization': 'bypass', 'url': 'i/1', 'bypass_actor': 'root',
+                                                   'approvals': []}))
+        self.assertEqual(('bypass', 'i/1', 'root'),
+                         tuple(record[k] for k in ('authorization', 'approval_issue', 'bypass_actor')))
+        self.assertIn('**bypass** i/1', (self.dir / 'summary').read_text())
 
     def test_strict_and_historical_promotion_gate(self):
         self.assertNotEqual(0, self.validate(REF, POLICY='strict').returncode)
@@ -221,7 +228,7 @@ elif 'containers[0].image' in query:
             self.assertEqual('restored', app['restoration']['outcome'])
             self.assertEqual(app['app'] + '-restored', app['restoration']['revision'])
         record = self.run_step(self.WF, 'Write the promotion record', ENVIRONMENT='test', IMAGE_REF=REF,
-                               DIGEST=DIGEST, REVISION=SHA, SOURCE=REPO_URL, APPROVALS='[]',
+                               DIGEST=DIGEST, REVISION=SHA, SOURCE=REPO_URL, APPROVAL='null',
                                APPS=json.dumps(apps), OUTCOME='failure', RUN='https://example.test/run',
                                ACTOR='tester', POLICY='legacy', RECEIPT='', ROLLBACK_REASON='',
                                RUNTIME_DIGEST=DIGEST, GITHUB_STEP_SUMMARY=str(self.dir / 'summary'))
@@ -566,13 +573,6 @@ sys.exit(97)
                 self.assertIn(f'| Vulnerability scan outcome | `{scan or "missing"}` |', report)
                 self.assertEqual(promotable, 'Promote this exact reference' in report)
                 self.assertEqual(not promotable, 'The digest is held' in report)
-                self.assertEqual(promotable, '### Production promotion approval' in report)
-                if promotable:
-                    record = json.loads(report.split('```json\n', 1)[1].split('\n```', 1)[0])
-                    self.assertEqual(('promote', REF), (record['operation'], record['artifact']))
-                    self.assertTrue(record['environment'].startswith('<COMPLETE:'))
-                    self.assertTrue(record['reason'].startswith('<COMPLETE:'))
-                    self.assertIn(f'Digest: `{DIGEST}`', report)
 
 
 class ManifestCompatibility(Step):

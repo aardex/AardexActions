@@ -1,0 +1,21 @@
+name: Production approval response
+description: Answer a command on a Production approval issue and re-run the waiting run. The run checks everything again.
+inputs:
+  approvers:
+    description: Pass vars.PRODUCTION_APPROVERS
+    required: true
+  break-glass:
+    description: Pass vars.PRODUCTION_BREAK_GLASS
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        ISSUE: ${{ github.event.issue.number }}
+        COMMENT: ${{ github.event.comment.id }}
+        PRODUCTION_APPROVERS: ${{ inputs.approvers }}
+        PRODUCTION_BREAK_GLASS: ${{ inputs.break-glass }}
+      run: python3 -I "$GITHUB_ACTION_PATH/../issue_approval.py" respond --issue "$ISSUE" --comment "$COMMENT"
