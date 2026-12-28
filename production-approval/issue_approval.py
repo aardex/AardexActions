@@ -265,11 +265,15 @@ def respond(github, number, comment_id, approvers, break_glass, now, sleep=time.
         github.comment(number, f'Not accepted: {refusal}')
         return
     for _ in range(60):
-        if github.run(run_id)['status'] == 'completed':
+        run = github.run(run_id)
+        if run['status'] == 'completed':
             try:
                 github.rerun(run_id)
                 return
             except Refused:
+                again = github.run(run_id)
+                if again['status'] != 'completed' or again['run_attempt'] != run['run_attempt']:
+                    return  # Another accepted comment has just restarted it.
                 break
         sleep(10)
     github.comment(number, 'Accepted, but the run could not restart by itself. Use "Re-run failed jobs" on the run.')
@@ -303,7 +307,7 @@ def main():
                 stream.write(f'### Production approval\n\n{refusal}\n')
         return 1
     with open(env['GITHUB_OUTPUT'], 'a', encoding='utf-8') as stream:
-        stream.write(f'record={json.dumps(record, separators=(",", ":"))}\n')
+        stream.write(f'record={json.dumps(record, separators=(",", ":"))}\nattempt={env["GITHUB_RUN_ATTEMPT"]}\n')
     who = record['bypass_actor'] or record['approvals'][0]['user']
     if record['authorization'] == 'bypass':
         print(f'::warning title=Break-glass::{who} started this operation without independent approval.')

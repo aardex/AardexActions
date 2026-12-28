@@ -39,8 +39,8 @@ class FakeGitHub:
     def create(self, title, body, author=approval.BOT):
         number = len(self.issues) + 1
         self.posts[number] = []
-        self.issues[number] = {'number': number, 'title': title, 'body': body, 'state': 'open', 'html_url': f'i/{number}',
-                               'user': {'login': author}, 'created_at': stamp(NOW)}
+        self.issues[number] = {'number': number, 'title': title, 'body': body, 'state': 'open',
+                               'html_url': f'i/{number}', 'user': {'login': author}, 'created_at': stamp(NOW)}
         return self.issues[number]
 
     def comment(self, number, body, login=approval.BOT, kind='Bot', **extra):
@@ -62,7 +62,7 @@ class FakeGitHub:
         return {'actor': {'login': actor}, 'triggering_actor': {'login': trigger}}
 
     def run(self, run_id):
-        return {'status': self.status.pop(0) if len(self.status) > 1 else self.status[0]}
+        return {'status': self.status.pop(0) if len(self.status) > 1 else self.status[0], 'run_attempt': 1}
 
     def rerun(self, run_id):
         if self.rerun_fails:
@@ -206,6 +206,10 @@ class IssueApproval(unittest.TestCase):
         self.assertEqual([7], self.github.reruns)
         self.github.rerun_fails = True
         self.assertIn('Re-run failed jobs', self.say('Bob', '/approve'))
+
+    def test_duplicate_approval_stays_quiet_while_the_run_restarts(self):
+        self.github.rerun_fails, self.github.status = True, ['completed', 'queued']
+        self.assertEqual('/approve', self.say('Bob', '/approve'))
 
 
 if __name__ == '__main__':

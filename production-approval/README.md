@@ -18,8 +18,8 @@ and Terraform plans do not use this action.
 3. The same run restarts by itself, on the same commit and with the same inputs. If it does not, use
    **Re-run failed jobs** on the run.
 
-A refused command gets a reply with the reason. A request expires after 72 hours. Each approval works once: a retry
-after a failed operation opens a new request.
+A refused command gets a reply with the reason. A request expires after 72 hours. Each approval works once: to
+retry a failed operation, use **Re-run all jobs**, which opens a new request.
 
 ## Set up a repository
 
@@ -43,6 +43,16 @@ after a failed operation opens a new request.
          artifact: ${{ inputs.plan_id }} # or an image digest, or repository@commit
          approvers: ${{ vars.PRODUCTION_APPROVERS }}
          break-glass: ${{ vars.PRODUCTION_BREAK_GLASS }}
+   ```
+
+   Keep this step in the job that changes Production, so that every retry needs a new approval. If the approval is a
+   separate job, publish its `attempt` output and add this condition to the Production job. Otherwise GitHub can
+   re-run that job alone, without a new approval:
+
+   ```yaml
+   if: >-
+     !cancelled() && !failure() && (needs.production-approval.result == 'skipped' ||
+     needs.production-approval.outputs.attempt == github.run_attempt)
    ```
 
    With `oci-promote-containerapp.yml`, set `require-approval: true` instead of adding this step.

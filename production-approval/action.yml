@@ -27,6 +27,9 @@ outputs:
   record:
     description: JSON result (operation, environment, artifact, issue, url, authorization, bypass_actor, approvals)
     value: ${{ steps.verify.outputs.record }}
+  attempt:
+    description: Run attempt that consumed the approval. A separate Production job must compare it with github.run_attempt.
+    value: ${{ steps.verify.outputs.attempt }}
 runs:
   using: composite
   steps:
